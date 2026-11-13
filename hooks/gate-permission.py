@@ -45,6 +45,7 @@ SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
 ENV_FILE = PROJECT / ".env"
 BOT_FIFO = PROJECT / "bot.send"
 PROJECT_NAME = PROJECT.name or "project"
+INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "env", "sudo"}
 
 
 def load_env():
@@ -154,8 +155,14 @@ def hint_for(tool, tool_input):
         p = tool_input.get("file_path", "?")
         return f' — "{PROJECT_NAME}: allow {tool}({p})"'
     if tool == "Bash":
-        c = (tool_input.get("command", "") or "").split()[0] or "?"
-        return f' — "{PROJECT_NAME}: allow Bash({c} *)"'
+        words = (tool_input.get("command", "") or "").split() or ["?"]
+        # "bash *" / "python3 *" would allow any script: pin the interpreter's
+        # first argument (the script), exact when there is nothing after it.
+        if words[0] in INTERPRETERS and len(words) > 1:
+            pinned = " ".join(words[:2])
+            glob = pinned if len(words) == 2 else f"{pinned} *"
+            return f' — "{PROJECT_NAME}: allow Bash({glob})"'
+        return f' — "{PROJECT_NAME}: allow Bash({words[0]} *)"'
     if tool == "Skill":
         n = tool_input.get("skill", "?")
         return f' — "{PROJECT_NAME}: allow Skill({n})"'
