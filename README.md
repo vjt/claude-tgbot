@@ -74,6 +74,8 @@ TELEGRAM_ADMIN_USER_IDS=<id_of_operator>
 TELEGRAM_PUBLISHER_USER_IDS=<id_of_publisher>
 TELEGRAM_VIEWER_USER_IDS=<id_of_viewer>
 TELEGRAM_ALLOWED_CHAT_IDS=<chat_id>
+# Optional: local Bot API server, see "File uploads"
+TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 ```
 
 ### Run (manual, for testing)
@@ -173,6 +175,16 @@ Callbacks come back as `CALLBACK` events with the `callback_data` string.
 ### File uploads
 
 Documents and photos are downloaded into `$CLAUDE_TGBOT_CONSUMER_DIR/inbox/<unix_ts>_<safe_name>` before the event is emitted, so the agent can read the file at the reported path without further API calls. Attachments over 20 MB are rejected with a polite reply.
+
+The 20 MB cap belongs to the cloud Bot API. To lift it to 2000 MB, run a [local Bot API server](https://github.com/tdlib/telegram-bot-api) with `--local` and set `TELEGRAM_BOT_API_URL` in the consumer `.env`. In local mode `getFile` returns an absolute path on the server's filesystem, so the server's `--dir` must be reachable at the same path from the bot; when it runs in a container, bind-mount it 1:1 and run it as the bot's uid. Before the first start, release the bot from the cloud once with `bin/botapi-logout-cloud.sh <consumer>/.env`. After that the cloud refuses the bot for 10 minutes.
+
+```bash
+docker run --rm --user 1000:1000 -e TELEGRAM_API_ID -e TELEGRAM_API_HASH \
+  -p 127.0.0.1:8081:8081 -v "$DIR:$DIR" --entrypoint telegram-bot-api \
+  aiogram/telegram-bot-api:10.5-linuxarm64 --local --dir="$DIR" --http-port=8081
+```
+
+`TELEGRAM_API_ID` / `TELEGRAM_API_HASH` come from https://my.telegram.org.
 
 ### Watching without re-arming
 

@@ -61,6 +61,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import sys
 import time
@@ -100,8 +101,6 @@ LOG_FILE = CONSUMER_DIR / "bot.log"
 FIFO = CONSUMER_DIR / "bot.send"
 INBOX = CONSUMER_DIR / "inbox"
 
-MAX_FILE_BYTES = 20 * 1024 * 1024  # 20 MB cap on Telegram attachments.
-
 # /start is the only command the bot interprets directly (identity bootstrap).
 # Every other slash-command flows through as a COMMAND event — the agent owns
 # the vocabulary, so adding a new command never requires a bot change.
@@ -125,6 +124,21 @@ def load_env() -> dict[str, str]:
 
 ENV = load_env()
 TOKEN = ENV.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or ""
+
+# Optional local Bot API server (github.com/tdlib/telegram-bot-api) running
+# with --local. The cloud API refuses getFile above 20 MB; a local server
+# serves up to 2000 MB. Opt-in per consumer: TELEGRAM_BOT_API_URL in .env,
+# e.g. http://127.0.0.1:8081. In local mode getFile answers with an absolute
+# path on the server's filesystem, so the server's --dir must be reachable
+# at the same path from this process (container: bind-mount it 1:1).
+BOT_API_URL = (
+    ENV.get("TELEGRAM_BOT_API_URL") or os.environ.get("TELEGRAM_BOT_API_URL") or ""
+).rstrip("/")
+LOCAL_MODE = bool(BOT_API_URL)
+MAX_FILE_BYTES = (2000 if LOCAL_MODE else 20) * 1024 * 1024
+# A local server fetches the whole file from Telegram before answering
+# getFile: minutes for a big one, far beyond PTB's 5 s default read timeout.
+GET_FILE_READ_TIMEOUT = 900.0
 
 
 def _parse_ids(spec: str) -> set[int]:
@@ -290,8 +304,15 @@ async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
     ts = int(time.time())
     safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in suggested_name) or "blob"
     dest = INBOX / f"{ts}_{safe}"
-    f = await bot.get_file(file_id)
-    await f.download_to_drive(custom_path=str(dest))
+    if not LOCAL_MODE:
+        f = await bot.get_file(file_id)
+        await f.download_to_drive(custom_path=str(dest))
+        return dest
+    f = await bot.get_file(file_id, read_timeout=GET_FILE_READ_TIMEOUT)
+    # Move, don't copy: the server would otherwise keep a second copy of
+    # every attachment forever. If the same file_id is requested again the
+    # server notices the file is gone and fetches it anew.
+    shutil.move(f.file_path, dest)
     return dest
 
 
@@ -751,12 +772,15 @@ def main() -> int:
     # buried the event log under hundreds of MB. Only surface real HTTP failures.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     INBOX.mkdir(exist_ok=True)
-    app = (
-        ApplicationBuilder()
-        .token(TOKEN)
-        .post_init(_post_init)
-        .build()
-    )
+    builder = ApplicationBuilder().token(TOKEN).post_init(_post_init)
+    if LOCAL_MODE:
+        builder = (
+            builder.base_url(f"{BOT_API_URL}/bot")
+            .base_file_url(f"{BOT_API_URL}/file/bot")
+            .local_mode(True)
+        )
+    log("*", f"bot api: {BOT_API_URL or 'cloud'} (max file {MAX_FILE_BYTES // (1024*1024)} MB)")
+    app = builder.build()
 
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
