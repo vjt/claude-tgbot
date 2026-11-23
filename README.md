@@ -186,7 +186,7 @@ Documents and photos are downloaded into `$CLAUDE_TGBOT_CONSUMER_DIR/inbox/<unix
 }
 ```
 
-A watch added or removed there starts or stops within seconds. A bring-up skill can check whether watchd is running (`grep -lsz '^WATCHD=' /proc/[0-9]*/environ`) and attach `Monitor` only when it is not.
+A watch added or removed there starts or stops within seconds. A bring-up skill can check whether watchd is running (`grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ`) and attach `Monitor` only when it is not.
 
 ### Permission gate (Claude Code hook)
 
