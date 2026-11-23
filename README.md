@@ -13,7 +13,7 @@ Not a one-click deploy. This is infrastructure — run it yourself on a host you
 ## How it works
 
 - **Telegram bot client** (`python-telegram-bot` v21+). Long-polls the Bot API, handles text messages, documents, photos, inline-keyboard callbacks, and slash commands. The bot only interprets `/start` (identity bootstrap); every other `/command` is forwarded to the agent as a `COMMAND` event, so the vocabulary is owned by whatever consumer you're driving.
-- **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, `DENIED`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation.
+- **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, `DENIED`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation. `Monitor` caps a watch at 30 minutes; [watchd](https://github.com/vjt/claude-watchd) runs the same tail for the session's whole life (see [Watching without re-arming](#watching-without-re-arming)).
 - **Named-pipe inbox** (`bot.send`). The agent writes commands like `SAY -1003456789 hello` or `REPLY <chat> <msg_id> ok` into the pipe; the bot translates them into Telegram API calls.
 - **Async-native FIFO reader** — the pipe is registered on the asyncio event loop via `loop.add_reader()`, opened `O_RDWR | O_NONBLOCK` so the kernel never surfaces EOF when an external writer closes. No thread, no blocking.
 - **Optional AUP / idle / turns watchdog** (`aup_watchdog.py`) — sidecar process that tails the active Claude Code session's jsonl and injects `/clear` into the driven tmux pane on Anthropic-policy refusals, after a configurable number of assistant turns, or when the session has been idle. Keeps long-running sessions from wedging without operator intervention.
@@ -173,6 +173,20 @@ Callbacks come back as `CALLBACK` events with the `callback_data` string.
 ### File uploads
 
 Documents and photos are downloaded into `$CLAUDE_TGBOT_CONSUMER_DIR/inbox/<unix_ts>_<safe_name>` before the event is emitted, so the agent can read the file at the reported path without further API calls. Attachments over 20 MB are rejected with a polite reply.
+
+### Watching without re-arming
+
+`Monitor` kills every watch after 30 minutes, so a session that listens to Telegram all day re-arms it twice an hour, a turn each, for nothing. [watchd](https://github.com/vjt/claude-watchd) is a Claude Code mod that runs the same command for the session's whole life and hands each stdout line to the agent as an event. List it in the consumer's `.claude/watchd.json`:
+
+```json
+{
+  "watches": [
+    { "name": "tg", "command": "tail -F -n 0 bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|DENIED|MARKUP_ERROR|ERROR) '" }
+  ]
+}
+```
+
+A watch added or removed there starts or stops within seconds. A bring-up skill can check whether watchd is running (`grep -lsz '^WATCHD=' /proc/[0-9]*/environ`) and attach `Monitor` only when it is not.
 
 ### Permission gate (Claude Code hook)
 
