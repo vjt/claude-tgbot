@@ -11,7 +11,7 @@ Bridge repo is pure code. Everything consumer-scoped (config, runtime state, sys
 ```
 claude-tgbot/                        ← THIS repo — pure bridge code, committed
 ├── bot.py                           ← PTB Application + async FIFO reader + stdout event stream
-├── aup_watchdog.py                  ← clear-sidecar: tails jsonl, kicks tmux pane on AUP / idle / turns
+├── aup_watchdog.py                  ← clear-sidecar: tails jsonl, kicks tmux pane on AUP / idle / context
 ├── .env.example                     ← template for consumers to copy
 ├── hooks/
 │   └── gate-permission.py           ← shipped as code; consumers symlink into their .claude/hooks/
@@ -85,12 +85,12 @@ Every forwarded event carries a `role=admin|publisher|viewer` suffix so the agen
 
 When touching the hook, remember it runs from both consumer sessions (via symlink) and bridge-maintenance sessions. Don't hardcode paths; use `$CLAUDE_PROJECT_DIR`. Don't assume a FIFO exists — the hook is best-effort (silent on missing FIFO / missing admin IDs).
 
-## AUP / idle / turns watchdog
+## AUP / idle / context watchdog
 
 `aup_watchdog.py` is a sidecar that keeps a long-lived Claude Code session healthy by injecting `/clear` into its tmux pane on three triggers:
 
 - **AUP refusal** — assistant text matches "Usage Policy" / "unable to respond" → immediate clear.
-- **Turns ≥ MAX_TURNS** (100) since last clear — eager preemptive clear.
+- **Context ≥ MAX_CTX_TOKENS** (300k) read by the last assistant reply — clear before the session gets expensive. Only transcripts that appear after start count as new sessions: Claude Code rewrites finished ones hours later.
 - **Idle ≥ IDLE_SEC** (600s) with no pending tool_use — free KV on quiet periods.
 
 All triggers share one `DEBOUNCE_SEC` (30s) cooldown. Nothing here runs claude itself — it only kicks the pane.
@@ -114,7 +114,7 @@ Don't skip stage 1 — it's cheap and unambiguous on the majority of deploys. Do
 
 **Deploy.** Copy `systemd/aup-watchdog.service.example` into `<consumer>/systemd/claude-<name>-aup-watchdog.service`, fill in the two Environment vars + paths, symlink into `~/.config/systemd/user/`, `daemon-reload`, `enable --now`. Restart after `aup_watchdog.py` changes.
 
-**When to touch the defaults.** `MAX_TURNS`, `IDLE_SEC`, `DEBOUNCE_SEC` are file-level constants — tune them in `aup_watchdog.py` itself if a consumer needs different cadence. Don't add per-consumer env knobs until a second consumer actually needs it.
+**When to touch the defaults.** `MAX_CTX_TOKENS`, `IDLE_SEC`, `DEBOUNCE_SEC` are file-level constants — tune them in `aup_watchdog.py` itself if a consumer needs different cadence. Don't add per-consumer env knobs until a second consumer actually needs it.
 
 ## Deployment
 

@@ -8,7 +8,8 @@ independent triggers:
 
 1. AUP refusal — assistant message matches "Usage Policy" / "unable to
    respond" pattern → clear immediately.
-2. Turns — MAX_TURNS assistant turns since last clear → eager clear.
+2. Context — the last assistant reply read MAX_CTX_TOKENS or more of
+   context, with no tool_use pending → clear.
 3. Idle — jsonl mtime hasn't advanced for IDLE_SEC AND there is no
    pending assistant tool_use awaiting a user tool_result → clear.
 4. Manual — SIGUSR1 forces a /clear + scrub on the next tick, bypassing
@@ -75,10 +76,13 @@ SCRUB_PROMPT_FILE = CONSUMER_DIR / "scrub_prompt.txt"
 BOT_FIFO = CONSUMER_DIR / "bot.send"
 
 POLL_SEC = 2
-DEBOUNCE_SEC = 60           # any clear — AUP / idle / turns — holds this window
+DEBOUNCE_SEC = 60           # any clear — AUP / idle / context — holds this window
                             # (must be ≥ PRE_CLEAR_WARN_SEC + POST_CLEAR_WAIT + buffer)
 IDLE_SEC = 1200             # 20 min of no jsonl writes = idle
-MAX_TURNS = 200             # assistant turns since last clear → eager clear
+# Context, in tokens, at which a /clear pays for itself. It replaces a count
+# of 200 assistant transcript lines, which cleared the agent at ~160k of a 1M
+# window (vjt 2026-11-23).
+MAX_CTX_TOKENS = 300000
 IDLE_MIN_TURNS = 30         # skip IDLE fire unless this many assistant turns accumulated
                             # since last clear — post-scrub /start bootstrap alone
                             # produces ~10-20 turns; firing IDLE off a mere
@@ -155,13 +159,8 @@ def load_scrub_prompt() -> str | None:
         return None
 
 
-def latest_jsonl() -> Path | None:
-    candidates = sorted(
-        PROJECT_DIR.glob("*.jsonl"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    return candidates[0] if candidates else None
+def newest(paths) -> Path | None:
+    return max(paths, key=lambda p: p.stat().st_mtime, default=None)
 
 
 def _descendant_pids(pid: str) -> list[str]:
@@ -349,6 +348,19 @@ def line_is_assistant_turn(line: str) -> bool:
     return rec.get("type") == "assistant"
 
 
+def line_ctx_tokens(line: str) -> int:
+    """Tokens of context the model read for this assistant reply (0 if none)."""
+    try:
+        rec = json.loads(line)
+    except json.JSONDecodeError:
+        return 0
+    if rec.get("type") != "assistant" or rec.get("isSidechain"):
+        return 0
+    usage = (rec.get("message") or {}).get("usage") or {}
+    return sum(usage.get(k) or 0 for k in (
+        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+
 def line_matches_aup(line: str) -> bool:
     try:
         rec = json.loads(line)
@@ -427,7 +439,7 @@ def fire_clear(
     force: bool = False,
 ) -> bool:
     """Inject /clear + scrub into the claude pane. Callers gate on their own
-    trigger conditions (AUP / TURNS / IDLE / SIGUSR1); this function is the
+    trigger conditions (AUP / CTX / IDLE / SIGUSR1); this function is the
     bare mechanism. `force=True` is reserved for SIGUSR1 (currently only
     semantic, kept as an explicit operator-intent signal)."""
     pane = resolve_claude_pane()
@@ -478,13 +490,18 @@ def main() -> int:
 
     log(f"watchdog starting — consumer={CONSUMER_DIR} "
         f"project_dir={PROJECT_DIR} escalate_chat={ESCALATE_CHAT or '<unset>'} "
-        f"(IDLE_SEC={IDLE_SEC}, DEBOUNCE_SEC={DEBOUNCE_SEC}, MAX_TURNS={MAX_TURNS})")
+        f"(IDLE_SEC={IDLE_SEC}, DEBOUNCE_SEC={DEBOUNCE_SEC}, MAX_CTX_TOKENS={MAX_CTX_TOKENS})")
     boot_ts = time.time()
+    # Only a transcript that did not exist before is a new session: Claude
+    # Code writes to a finished one again hours later, and following the
+    # newest mtime switched to it and replayed its whole history into the
+    # counters (claude-ircbot, 2026-11-23: a /clear at 12% of the context).
+    seen: set[Path] | None = None
     current_file: Path | None = None
     current_pos = 0
     last_fire = 0.0
-    first_attach = True
     turns_since_clear = 0
+    ctx_tokens = 0
 
     while True:
         try:
@@ -492,21 +509,24 @@ def main() -> int:
                 time.sleep(POLL_SEC)
                 continue
 
-            latest = latest_jsonl()
-            if latest is None:
+            files = set(PROJECT_DIR.glob("*.jsonl"))
+            if seen is None:
+                # first look: attach to the newest from its end
+                seen = files
+                current_file = newest(files)
+                if current_file:
+                    current_pos = current_file.stat().st_size
+                    log(f"tailing {current_file.name} from offset {current_pos} (skipping history)")
+            elif files - seen:
+                current_file = newest(files - seen)
+                seen |= files
+                current_pos = 0
+                log(f"tailing {current_file.name} (new session)")
+                turns_since_clear = 0
+                ctx_tokens = 0
+            if current_file is None:
                 time.sleep(POLL_SEC)
                 continue
-
-            if latest != current_file:
-                if first_attach:
-                    current_pos = latest.stat().st_size
-                    log(f"tailing {latest.name} from offset {current_pos} (skipping history)")
-                    first_attach = False
-                else:
-                    current_pos = 0
-                    log(f"tailing {latest.name} (new session)")
-                current_file = latest
-                turns_since_clear = 0
 
             # --- AUP trigger: tail new lines and pattern-match ---
             with current_file.open("r", encoding="utf-8", errors="replace") as f:
@@ -518,7 +538,7 @@ def main() -> int:
             fired_this_tick = False
 
             # --- Manual trigger: SIGUSR1 forces a /clear + scrub now ---
-            # Bypasses debounce and AUP/turns/idle logic — for testing the
+            # Bypasses debounce and AUP/context/idle logic — for testing the
             # scrub flow on demand. `systemctl --user kill -s SIGUSR1 …`.
             global _manual_fire
             if _manual_fire:
@@ -534,6 +554,7 @@ def main() -> int:
                         continue
                     if line_is_assistant_turn(line):
                         turns_since_clear += 1
+                        ctx_tokens = line_ctx_tokens(line) or ctx_tokens
                     if line_matches_aup(line):
                         if now - last_fire < DEBOUNCE_SEC:
                             log("AUP match (debounced, skipping)")
@@ -544,15 +565,16 @@ def main() -> int:
                             fired_this_tick = True
                         break
 
-            # --- Turns trigger: MAX_TURNS assistant turns since last clear ---
-            if not fired_this_tick and turns_since_clear >= MAX_TURNS:
+            # --- Context trigger: the last reply saw MAX_CTX_TOKENS or more ---
+            if not fired_this_tick and ctx_tokens >= MAX_CTX_TOKENS:
                 if now - last_fire < DEBOUNCE_SEC:
                     pass  # wait out debounce, fire next tick
                 elif has_pending_tool_use(tail_lines(current_file)):
-                    log(f"turns {turns_since_clear} but pending tool_use — skipping")
-                elif fire_clear(f"TURNS {turns_since_clear}"):
+                    log(f"context {ctx_tokens} but pending tool_use — skipping")
+                elif fire_clear(f"CTX {ctx_tokens}"):
                     last_fire = now
                     turns_since_clear = 0
+                    ctx_tokens = 0
                     fired_this_tick = True
 
             # --- Idle trigger: jsonl quiet + no pending tool_use ---

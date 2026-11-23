@@ -16,7 +16,7 @@ Not a one-click deploy. This is infrastructure — run it yourself on a host you
 - **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, `DENIED`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation. `Monitor` caps a watch at 30 minutes; [watchd](https://github.com/vjt/claude-watchd) runs the same tail for the session's whole life (see [Watching without re-arming](#watching-without-re-arming)).
 - **Named-pipe inbox** (`bot.send`). The agent writes commands like `SAY -1003456789 hello` or `REPLY <chat> <msg_id> ok` into the pipe; the bot translates them into Telegram API calls.
 - **Async-native FIFO reader** — the pipe is registered on the asyncio event loop via `loop.add_reader()`, opened `O_RDWR | O_NONBLOCK` so the kernel never surfaces EOF when an external writer closes. No thread, no blocking.
-- **Optional AUP / idle / turns watchdog** (`aup_watchdog.py`) — sidecar process that tails the active Claude Code session's jsonl and injects `/clear` into the driven tmux pane on Anthropic-policy refusals, after a configurable number of assistant turns, or when the session has been idle. Keeps long-running sessions from wedging without operator intervention.
+- **Optional AUP / idle / context watchdog** (`aup_watchdog.py`) — sidecar process that tails the active Claude Code session's jsonl and injects `/clear` into the driven tmux pane on Anthropic-policy refusals, once its context passes a size, or when the session has been idle. Keeps long-running sessions from wedging without operator intervention.
 
 About 350 lines of Python for the bot, plus ~300 more for the optional watchdog. Single external dependency: `python-telegram-bot`.
 
@@ -247,12 +247,12 @@ journalctl --user -u claude-tgbot-bot.service -f
 
 Running two consumers side-by-side on the same host? Give each its own unit name (e.g. `claude-foo-bot.service`, `claude-bar-bot.service`), its own `.env` in its own consumer dir, its own bot token — one bridge checkout can drive both.
 
-## AUP / idle / turns watchdog (optional)
+## AUP / idle / context watchdog (optional)
 
 `aup_watchdog.py` is a sidecar you can run alongside the bot to keep a long-lived Claude Code session from wedging. It tails the active session's jsonl under `~/.claude/projects/<encoded-consumer-path>/` and injects `/clear` into the `claude` tmux pane on three independent triggers:
 
 - **AUP refusal** — assistant text matches `"Usage Policy"` / `"unable to respond"` → immediate clear.
-- **Assistant turns since last clear** reach `MAX_TURNS` (default 100) → eager preemptive clear to free KV cache.
+- **Context** — the last assistant reply read `MAX_CTX_TOKENS` (default 300k) or more → clear, so each turn stops re-reading a huge prompt.
 - **Idle** — jsonl mtime has not advanced for `IDLE_SEC` (default 600s) AND no `tool_use` is in flight → clear.
 
 All triggers share one `DEBOUNCE_SEC` (30s) cooldown so back-to-back clears cannot stack. The watchdog never runs `claude` itself — it only sends `/clear<Enter>` into the pane via `tmux send-keys`.
