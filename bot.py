@@ -306,7 +306,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     msg_id = m.message_id
     text = m.text or m.caption or ""
     emit("MSG", chat_id, msg_id, _one_line(text), _tail(update))
-    log("<", f"MSG chat={chat_id} msg={msg_id} user={_username_of(update)} text={text[:200]!r}")
+    log("<", f"MSG chat={chat_id} msg={msg_id} {_tail(update)} text={text[:200]!r}")
 
 
 async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
@@ -346,7 +346,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     emit("DOCUMENT", update.effective_chat.id, m.message_id, str(path),
          *_caption_fields(m), _tail(update))
-    log("<", f"DOCUMENT chat={update.effective_chat.id} msg={m.message_id} path={path}{_caption_log(m)}")
+    log("<", f"DOCUMENT chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -369,7 +369,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     emit("PHOTO", update.effective_chat.id, m.message_id, str(path),
          *_caption_fields(m), _tail(update))
-    log("<", f"PHOTO chat={update.effective_chat.id} msg={m.message_id} path={path}{_caption_log(m)}")
+    log("<", f"PHOTO chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -397,7 +397,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     emit("VOICE", update.effective_chat.id, m.message_id, str(path),
          f"duration={media.duration or 0}", *_caption_fields(m), _tail(update))
-    log("<", f"VOICE chat={update.effective_chat.id} msg={m.message_id} path={path}{_caption_log(m)}")
+    log("<", f"VOICE chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
 
 
 def _parse_command(text: str) -> tuple[str, str]:
@@ -436,7 +436,7 @@ async def on_any_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         f"args={_one_line(args)}",
         _tail(update),
     )
-    log("<", f"COMMAND /{name} chat={update.effective_chat.id} args={args!r}")
+    log("<", f"COMMAND /{name} chat={update.effective_chat.id} {_tail(update)} args={args!r}")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -458,7 +458,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = q.message.chat.id if q.message else 0
     msg_id = q.message.message_id if q.message else 0
     emit("CALLBACK", chat_id, msg_id, _one_line(q.data or ""), _tail(update))
-    log("<", f"CALLBACK chat={chat_id} msg={msg_id} data={q.data!r}")
+    log("<", f"CALLBACK chat={chat_id} msg={msg_id} {_tail(update)} data={q.data!r}")
 
 
 # ---- FIFO outbox --------------------------------------------------------
