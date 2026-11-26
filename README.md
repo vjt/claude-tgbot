@@ -119,9 +119,9 @@ Telegram's identity is stronger than IRC's (numeric ids, not nicks), so there is
 READY
 FIFO_READY <path>
 MSG       <chat_id> <msg_id> <json_text>        user=<username> role=<admin|publisher|viewer>
-DOCUMENT  <chat_id> <msg_id> <local_path>       user=<username> role=<admin|publisher|viewer>
-PHOTO     <chat_id> <msg_id> <local_path>       user=<username> role=<admin|publisher|viewer>
-VOICE     <chat_id> <msg_id> <local_path> duration=<s> user=<username> role=<admin|publisher|viewer>
+DOCUMENT  <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<admin|publisher|viewer>
+PHOTO     <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<admin|publisher|viewer>
+VOICE     <chat_id> <msg_id> <local_path> duration=<s> [caption=<json>] user=<username> role=<admin|publisher|viewer>
 COMMAND   <chat_id> <msg_id> <cmd> args=<json>  user=<username> role=<admin|publisher|viewer>
 CALLBACK  <chat_id> <msg_id> <json_data>        user=<username> role=<admin|publisher|viewer>
 IDENTIFY  chat_id=<n> user_id=<n> username=<s>  role=<admin|publisher|viewer|none>
@@ -130,7 +130,7 @@ MARKUP_ERROR <chat_id>  <path_or_dash> <json_detail>
 ERROR        <stage>    <detail>
 ```
 
-Text fields are JSON-encoded so newlines and quotes survive single-line emission.
+Text fields are JSON-encoded so newlines and quotes survive single-line emission. `caption=` appears on media events only when the sender wrote text under the attachment; it is the only place that text arrives.
 
 ### FIFO verbs
 

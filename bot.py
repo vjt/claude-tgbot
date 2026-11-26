@@ -226,6 +226,16 @@ def _one_line(s: str | None) -> str:
     return json.dumps(s if s is not None else "", ensure_ascii=False)
 
 
+def _caption_fields(m) -> list[str]:
+    """Optional `caption=<json>` field for media events. Absent when the
+    sender wrote nothing under the attachment."""
+    return [f"caption={_one_line(m.caption)}"] if m.caption else []
+
+
+def _caption_log(m) -> str:
+    return f" caption={m.caption[:200]!r}" if m.caption else ""
+
+
 def _authorize(update: Update) -> tuple[bool, str]:
     """Gate every inbound update. Returns (ok, reason-if-not).
 
@@ -334,8 +344,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except Exception as e:
         emit("ERROR", "document-download", repr(e))
         return
-    emit("DOCUMENT", update.effective_chat.id, m.message_id, str(path), _tail(update))
-    log("<", f"DOCUMENT chat={update.effective_chat.id} msg={m.message_id} path={path}")
+    emit("DOCUMENT", update.effective_chat.id, m.message_id, str(path),
+         *_caption_fields(m), _tail(update))
+    log("<", f"DOCUMENT chat={update.effective_chat.id} msg={m.message_id} path={path}{_caption_log(m)}")
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -356,8 +367,9 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         emit("ERROR", "photo-download", repr(e))
         return
-    emit("PHOTO", update.effective_chat.id, m.message_id, str(path), _tail(update))
-    log("<", f"PHOTO chat={update.effective_chat.id} msg={m.message_id} path={path}")
+    emit("PHOTO", update.effective_chat.id, m.message_id, str(path),
+         *_caption_fields(m), _tail(update))
+    log("<", f"PHOTO chat={update.effective_chat.id} msg={m.message_id} path={path}{_caption_log(m)}")
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -384,8 +396,8 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         emit("ERROR", "voice-download", repr(e))
         return
     emit("VOICE", update.effective_chat.id, m.message_id, str(path),
-         f"duration={media.duration or 0}", _tail(update))
-    log("<", f"VOICE chat={update.effective_chat.id} msg={m.message_id} path={path}")
+         f"duration={media.duration or 0}", *_caption_fields(m), _tail(update))
+    log("<", f"VOICE chat={update.effective_chat.id} msg={m.message_id} path={path}{_caption_log(m)}")
 
 
 def _parse_command(text: str) -> tuple[str, str]:
