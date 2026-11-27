@@ -810,7 +810,10 @@ def main() -> int:
     try:
         app.run_polling(
             allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
+            # Messages that arrived while the bridge was down are thrown away unless the consumer says
+            # TELEGRAM_KEEP_PENDING=1: an agent bridging people (a consumer) must not lose what they wrote
+            # during a restart or a reboot; Telegram keeps them 24 h.
+            drop_pending_updates=(ENV.get("TELEGRAM_KEEP_PENDING") or os.environ.get("TELEGRAM_KEEP_PENDING")) != "1",
             stop_signals=(signal.SIGINT, signal.SIGTERM),
         )
     except Exception as e:

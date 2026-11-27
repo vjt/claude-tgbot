@@ -76,6 +76,8 @@ TELEGRAM_VIEWER_USER_IDS=<id_of_viewer>
 TELEGRAM_ALLOWED_CHAT_IDS=<chat_id>
 # Optional: local Bot API server, see "File uploads"
 TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
+# optional: deliver what arrived while the bridge was down (default: dropped at start)
+TELEGRAM_KEEP_PENDING=1
 ```
 
 ### Run (manual, for testing)
