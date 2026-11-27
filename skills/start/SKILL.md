@@ -29,7 +29,7 @@ Monitor(
   description="tgbot events",
   persistent=true,
   timeout_ms=3600000,
-  command="tail -n0 -F bot.stdout.log 2>&1 | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|COMMAND|CALLBACK|IDENTIFY|DENIED|MARKUP_ERROR|ERROR|FIFO_READY|READY)'"
+  command="tail -n0 -F bot.stdout.log 2>&1 | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|COMMAND|CALLBACK|IDENTIFY|MARKUP_ERROR|ERROR|FIFO_READY|READY)'"
 )
 ```
 
@@ -62,7 +62,6 @@ Next action comes from the Monitor. Event reference:
 - `DOCUMENT` / `PHOTO` — an attachment. The file is already downloaded under `inbox/`; the event carries the path.
 - `COMMAND <chat_id> <msg_id> <cmd> args=<json>` — a slash command from the user. Vocabulary is consumer-defined; handle per your CLAUDE.md.
 - `IDENTIFY` — someone DMed `/start` to the bot. Forward the user_id/chat_id to admin via `SAY` so they can decide whether to authorize.
-- `DENIED` — bot rejected an unauthorized message. Don't reply.
 - `MARKUP_ERROR` — previous `*HTML` send failed to parse. Rewrite body, retry.
 
 ## FIFO verbs quick reference

@@ -13,7 +13,7 @@ Not a one-click deploy. This is infrastructure — run it yourself on a host you
 ## How it works
 
 - **Telegram bot client** (`python-telegram-bot` v21+). Long-polls the Bot API, handles text messages, documents, photos, inline-keyboard callbacks, and slash commands. The bot only interprets `/start` (identity bootstrap); every other `/command` is forwarded to the agent as a `COMMAND` event, so the vocabulary is owned by whatever consumer you're driving.
-- **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, `DENIED`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation. `Monitor` caps a watch at 30 minutes; [watchd](https://github.com/vjt/claude-watchd) runs the same tail for the session's whole life (see [Watching without re-arming](#watching-without-re-arming)).
+- **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation. `Monitor` caps a watch at 30 minutes; [watchd](https://github.com/vjt/claude-watchd) runs the same tail for the session's whole life (see [Watching without re-arming](#watching-without-re-arming)).
 - **Named-pipe inbox** (`bot.send`). The agent writes commands like `SAY -1003456789 hello` or `REPLY <chat> <msg_id> ok` into the pipe; the bot translates them into Telegram API calls.
 - **Async-native FIFO reader** — the pipe is registered on the asyncio event loop via `loop.add_reader()`, opened `O_RDWR | O_NONBLOCK` so the kernel never surfaces EOF when an external writer closes. No thread, no blocking.
 - **Optional AUP / idle / context watchdog** (`aup_watchdog.py`) — sidecar process that tails the active Claude Code session's jsonl and injects `/clear` into the driven tmux pane on Anthropic-policy refusals, once its context passes a size, or when the session has been idle. Keeps long-running sessions from wedging without operator intervention.
@@ -99,7 +99,7 @@ Hard boundary at the bot layer, not the LLM layer. Three roles, one chat scope:
 - **admins** (`TELEGRAM_ADMIN_USER_IDS`) — full access, and receive permission-prompt DMs from the Claude Code hook when the agent attempts a tool outside its allow-list.
 - **publishers** (`TELEGRAM_PUBLISHER_USER_IDS`) — can talk to the bot (messages, documents, commands) but do not receive permission prompts.
 - **viewers** (`TELEGRAM_VIEWER_USER_IDS`) — reach the agent but carry **no authority**. Their events are forwarded tagged `role=viewer` and the agent does not act on their instructions. Use for people who should be present in the chat and visible to the agent without being able to task it. No permission prompts.
-- **everyone else** — events from non-listed users are logged to `bot.log` and reported as `DENIED` on stdout, but **never forwarded** to the agent as `MSG` / `DOCUMENT` / `PHOTO` / `COMMAND`.
+- **everyone else** — events from non-listed users or chats are dropped: one `DENIED` line in `bot.log`, nothing on stdout, no reply. They **never reach** the agent, not even as a notice, so a group the bot sits in costs the agent nothing.
 
 Additionally, `update.effective_chat.id` must be in `TELEGRAM_ALLOWED_CHAT_IDS`. An admin messaging from an unknown chat is still denied.
 
@@ -124,8 +124,7 @@ PHOTO     <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=
 VOICE     <chat_id> <msg_id> <local_path> duration=<s> [caption=<json>] user=<username> role=<admin|publisher|viewer>
 COMMAND   <chat_id> <msg_id> <cmd> args=<json>  user=<username> role=<admin|publisher|viewer>
 CALLBACK  <chat_id> <msg_id> <json_data>        user=<username> role=<admin|publisher|viewer>
-IDENTIFY  chat_id=<n> user_id=<n> username=<s>  role=<admin|publisher|viewer|none>
-DENIED       <kind>     user_id=<n> chat_id=<n>    username=<s>
+IDENTIFY  chat_id=<n> user_id=<n> username=<s>  role=<admin|publisher|viewer>   (allowed /start only)
 MARKUP_ERROR <chat_id>  <path_or_dash> <json_detail>
 ERROR        <stage>    <detail>
 ```
@@ -193,7 +192,7 @@ docker run --rm --user 1000:1000 -e TELEGRAM_API_ID -e TELEGRAM_API_HASH \
 ```json
 {
   "watches": [
-    { "name": "tg", "command": "tail -F -n 0 bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|DENIED|MARKUP_ERROR|ERROR) '" }
+    { "name": "tg", "command": "tail -F -n 0 bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|MARKUP_ERROR|ERROR) '" }
   ]
 }
 ```

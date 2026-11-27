@@ -15,8 +15,7 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   VOICE <chat_id> <msg_id> <path> duration=<s> user=<username>
   COMMAND <chat_id> <msg_id> <cmd> args=<json_args> user=<username>
   CALLBACK <chat_id> <msg_id> <json_data> user=<username>
-  IDENTIFY chat_id=<n> user_id=<n> username=<s>
-  DENIED <kind> user_id=<n> chat_id=<n> username=<s>
+  IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   MARKUP_ERROR <chat_id> <path_or_dash> <json_detail>
   ERROR <stage> <detail>
 
@@ -253,19 +252,15 @@ def _authorize(update: Update) -> tuple[bool, str]:
     return True, "ok"
 
 
-async def _deny(update: Update, kind: str, reply_text: str | None) -> None:
+async def _deny(update: Update, kind: str) -> None:
+    """Drop it: one line in bot.log, nothing on stdout, no reply. A denied update on stdout reaches the
+    agent and costs it tokens for something it must ignore anyway; a group the bot sits in but is not
+    allowed would cost one event per message, and a reply there is noise."""
     u = update.effective_user
     c = update.effective_chat
     uid = u.id if u else 0
     cid = c.id if c else 0
-    uname = _username_of(update)
-    emit("DENIED", kind, f"user_id={uid}", f"chat_id={cid}", f"username={uname}")
-    log("*", f"DENIED {kind} user_id={uid} chat_id={cid} username={uname}")
-    if reply_text and update.effective_message:
-        try:
-            await update.effective_message.reply_text(reply_text)
-        except Exception as e:
-            emit("ERROR", "deny-reply", repr(e))
+    log("*", f"DENIED {kind} user_id={uid} chat_id={cid} username={_username_of(update)}")
 
 
 # ---- Inbound handlers ---------------------------------------------------
@@ -282,7 +277,8 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uname = _username_of(update)
     role = _role_of(uid)
     ok, _reason = _authorize(update)
-    emit("IDENTIFY", f"chat_id={cid}", f"user_id={uid}", f"username={uname}", f"role={role}")
+    if ok:  # an unknown /start is answered with its ids (bootstrap) but never reaches the agent
+        emit("IDENTIFY", f"chat_id={cid}", f"user_id={uid}", f"username={uname}", f"role={role}")
     log("<", f"/start from user_id={uid} chat_id={cid} username={uname} role={role} authorized={ok}")
     if ok:
         await update.effective_message.reply_text(
@@ -297,7 +293,7 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ok, reason = _authorize(update)
     if not ok:
-        await _deny(update, "MSG", "not authorized")
+        await _deny(update, "MSG")
         return
     m = update.effective_message
     if not m:
@@ -329,7 +325,7 @@ async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ok, _ = _authorize(update)
     if not ok:
-        await _deny(update, "DOCUMENT", "not authorized")
+        await _deny(update, "DOCUMENT")
         return
     m = update.effective_message
     if not m or not m.document:
@@ -352,7 +348,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ok, _ = _authorize(update)
     if not ok:
-        await _deny(update, "PHOTO", "not authorized")
+        await _deny(update, "PHOTO")
         return
     m = update.effective_message
     if not m or not m.photo:
@@ -377,7 +373,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     consumer's business (the bridge stays dependency-free)."""
     ok, _ = _authorize(update)
     if not ok:
-        await _deny(update, "VOICE", "not authorized")
+        await _deny(update, "VOICE")
         return
     m = update.effective_message
     if not m:
@@ -420,7 +416,7 @@ async def on_any_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     """
     ok, _ = _authorize(update)
     if not ok:
-        await _deny(update, "COMMAND", "not authorized")
+        await _deny(update, "COMMAND")
         return
     m = update.effective_message
     if not m:
@@ -449,7 +445,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await q.answer("not authorized")
         except Exception:
             pass
-        await _deny(update, "CALLBACK", None)
+        await _deny(update, "CALLBACK")
         return
     try:
         await q.answer()

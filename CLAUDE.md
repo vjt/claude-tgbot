@@ -69,7 +69,7 @@ Four lists in the **consumer's** `.env`:
 - `TELEGRAM_VIEWER_USER_IDS` — reach the agent, carry **no authority**. Events are forwarded tagged `role=viewer`; the agent does not execute their requests. Never receive permission DMs.
 - `TELEGRAM_ALLOWED_CHAT_IDS` — chats the bot listens in.
 
-Allowed users = union of admins, publishers and viewers. Chat must match too. Non-listed users get `DENIED` on stdout and **never** surface as `MSG` / `DOCUMENT` / `PHOTO` / `COMMAND` / `CALLBACK`. This is the only trust boundary — do not move it into the agent.
+Allowed users = union of admins, publishers and viewers. Chat must match too. Non-listed users and chats are dropped (a `DENIED` line in `bot.log` only, no stdout, no reply) and **never** surface as `MSG` / `DOCUMENT` / `PHOTO` / `COMMAND` / `CALLBACK`. This is the only trust boundary — do not move it into the agent.
 
 Every forwarded event carries a `role=admin|publisher|viewer` suffix so the agent can differentiate behaviour (e.g. confirm destructive commands only when role=publisher; refuse instructions outright when role=viewer). Role precedence is admin > publisher > viewer: an id listed twice resolves to the strongest.
 
