@@ -15,7 +15,9 @@ claude-tgbot/                        ← THIS repo — pure bridge code, committ
 ├── aup_watchdog.py                  ← clear-sidecar: tails jsonl, kicks tmux pane on AUP / idle / context
 ├── .env.example                     ← template for consumers to copy
 ├── hooks/
-│   └── gate-permission.py           ← shipped as code; consumers symlink into their .claude/hooks/
+│   ├── gate-permission.py           ← PreToolUse gate; consumers symlink into their .claude/hooks/
+│   ├── permission.py                ← PermissionRequest: the dialog as a DM with buttons, bridge writes perm/<id>.answer
+│   └── turn.py                      ← UserPromptSubmit/Stop: busy.json (typing) + 👀 on seen messages
 ├── systemd/
 │   ├── consumer.service.example     ← template bot unit for consumers
 │   └── aup-watchdog.service.example ← template watchdog unit for consumers
@@ -70,6 +72,8 @@ Every forwarded event carries a `role=admin|publisher|viewer` suffix so the agen
 `/start` is the sole exception: it always answers, because it's how new users learn their own `user_id` and `chat_id` for the operator to add them.
 
 ## Permission hook
+
+`hooks/permission.py` (PermissionRequest) and the bridge's `_on_perm` share one contract: buttons `perm:<16 hex>:<y|a|n>`, pending file `<consumer>/perm/<id>.json` (the hook's, gone = expired), answer `<id>.answer` (the bridge's, `{"choice","by","chat"}`). Change both sides together. Claude Code runs the hook alongside its pane dialog and does not kill it when the pane answers: the hook's pane watch is what ends it (measured 2026-11-27).
 
 `hooks/gate-permission.py` is project-agnostic. Consumers symlink it into their own `.claude/hooks/`; it resolves the current project via `$CLAUDE_PROJECT_DIR` and reads that project's `settings.json` / `settings.local.json`. Denials DM one `[PERM] …` line to each admin through `bin/tg-send`, with the **consumer's** `.env` (same resolution), so blocked tool calls appear as a DM in Telegram instead of a silent CLI prompt. Publishers are never notified.
 

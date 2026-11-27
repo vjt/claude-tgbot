@@ -213,6 +213,19 @@ docker run --rm --user 1000:1000 -e TELEGRAM_API_ID -e TELEGRAM_API_HASH \
 
 A watch added or removed there starts or stops within seconds. A bring-up skill can check whether watchd is running (`grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ`) and attach `Monitor` only when it is not.
 
+### Permission dialogs on Telegram: `hooks/permission.py`
+
+A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the agent's bot with the request and buttons ✅ sì (this once), ✅ sempre (also store the rule Claude Code suggests, which the DM shows; it lands where Claude Code says, usually `.claude/settings.local.json`) and ❌ no. The bridge takes the tap itself (no `CALLBACK` event, no tokens; only an admin's tap counts), writes it to `<consumer>/perm/<id>.answer`, and marks the message with who decided what. The hook answers Claude Code and the agent goes on with nobody at its pane.
+
+```json
+"PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600,
+  "command": "python3 ~/code/claude-tgbot/hooks/permission.py /path/to/consumer"}]}]
+```
+
+Claude Code shows its dialog in the pane while the hook runs, and whichever answers first decides; it also fires for subagents' requests. It does not stop the hook when the pane answers, so the hook watches the pane (the `claude` whose cwd is `$CLAUDE_PROJECT_DIR`): dialog gone = decided there, and the DM says so. No tap within `TELEGRAM_PERM_WAIT` seconds (consumer `.env`, default 300), no admin, or no DM sent: the hook says nothing and only the pane decides. The `timeout` must outlast the wait. Add `perm/` to the consumer's `.gitignore` if the consumer dir is a repo.
+
+It suits an agent that runs on Claude Code's own rules. With `gate-permission.py` (below) wired too, the gate denies first and this hook rarely fires.
+
 ### Permission gate (Claude Code hook)
 
 `hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, the hook denies fast and DMs every admin (`TELEGRAM_ADMIN_USER_IDS`) a `[PERM] <tool> …` line through `bin/tg-send` with the consumer's `.env`, so the blocked call appears on Telegram instead of a silent CLI prompt. Publishers are not notified.
