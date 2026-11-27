@@ -30,7 +30,7 @@ Config via env (set by the systemd unit):
     CLAUDE_TGBOT_TMUX_WINDOW    tmux target for list-panes, e.g. 0:myproject
     CLAUDE_TGBOT_ESCALATE_CHAT  (optional) Telegram chat_id to DM when pane
                                 resolution stays broken for RESOLVE_ALERT_SEC.
-                                Uses consumer's bot.send FIFO (SAY verb).
+                                Sent with bin/tg-send.
                                 Unset = silent (log-only).
 
 Optional per-consumer scrub: if `<consumer>/scrub_prompt.txt` exists,
@@ -73,7 +73,7 @@ else:
     )
 
 SCRUB_PROMPT_FILE = CONSUMER_DIR / "scrub_prompt.txt"
-BOT_FIFO = CONSUMER_DIR / "bot.send"
+TG_SEND = Path(__file__).resolve().parent / "bin" / "tg-send"
 
 POLL_SEC = 2
 DEBOUNCE_SEC = 60           # any clear — AUP / idle / context — holds this window
@@ -137,15 +137,17 @@ def log(msg: str) -> None:
     _log_state["repeat"] = 0
 
 
-def send_fifo_say(chat_id: str, msg: str) -> None:
-    """Fire a SAY to the tgbot FIFO — best effort, never raises."""
+def send_tg(chat_id: str, msg: str) -> None:
+    """One message through bin/tg-send — best effort, never raises."""
     if not chat_id:
         return
     try:
-        with BOT_FIFO.open("w") as f:
-            f.write(f"SAY {chat_id} {msg}\n")
-    except OSError as e:
-        _emit(f"FIFO write failed: {e!r}")
+        r = subprocess.run([str(TG_SEND), "--env", str(CONSUMER_DIR / ".env"), "--chat", chat_id],
+                           input=msg, text=True, capture_output=True, timeout=90)
+        if "sent id=" not in r.stdout:
+            _emit(f"tg-send failed: {r.stderr.strip()}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _emit(f"tg-send failed: {e!r}")
 
 
 def load_scrub_prompt() -> str | None:
@@ -458,12 +460,12 @@ def fire_clear(
                 f"{int(now - fail_since)}s — /clear injection stalled ({reason})"
             )
             log(f"ESCALATING to chat={ESCALATE_CHAT or '<unset>'}: {msg}")
-            send_fifo_say(ESCALATE_CHAT, msg)
+            send_tg(ESCALATE_CHAT, msg)
             _resolve_state["alerted"] = True
         log(f"{reason} but no claude pane found with cwd={CONSUMER_DIR} — skipping")
         return False
     if _resolve_state["alerted"]:
-        send_fifo_say(
+        send_tg(
             ESCALATE_CHAT,
             f"watchdog: pane resolved again ({pane}) — back to normal",
         )

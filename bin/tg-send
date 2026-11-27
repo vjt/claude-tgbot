@@ -10,6 +10,10 @@ the exit status is non-zero.
     tg-send --chat <id> --reply-to <msg_id> < text
     tg-send --chat <id> --voice reply.ogg [--caption "..."]   also --photo, --document
     tg-send --chat <id> --html < text              parse_mode HTML
+    tg-send --chat <id> --keyboard '[[{"text":"Sì","callback_data":"y"}]]' < text   buttons (CALLBACK events)
+    tg-send --chat <id> --edit <msg_id> < text     replace a message's text (prints `edited id=N`)
+    tg-send --chat <id> --typing                   'typing…' indicator
+    tg-send --chat <id> --ban <user_id>            ban from the group
 
 Bot and server come from the consumer's .env (TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_API_URL): --env <file>,
 or $CLAUDE_TGBOT_CONSUMER_DIR/.env. A bot outside a consumer: --token-file <file> [--api <url>]. --chat
@@ -74,7 +78,7 @@ def multipart(fields, file_field, path):
 
 
 def call(api, token, method, fields, file_field=None, path=None):
-    """One API call with retries. Returns the message_id, or raises SystemExit with the reason."""
+    """One API call with retries. Returns the API's result, or raises SystemExit with the reason."""
     url = f"{api}/bot{token}/{method}"
     if file_field:
         body, ctype = multipart(fields, file_field, path)
@@ -85,7 +89,7 @@ def call(api, token, method, fields, file_field=None, path=None):
         try:
             req = urllib.request.Request(url, body, {"Content-Type": ctype})
             with urllib.request.urlopen(req, timeout=60) as r:
-                return json.load(r)["result"]["message_id"]
+                return json.load(r)["result"]
         except urllib.error.HTTPError as e:
             try:
                 err = json.load(e)
@@ -116,7 +120,12 @@ def main():
     media.add_argument("--voice")
     media.add_argument("--photo")
     media.add_argument("--document")
+    media.add_argument("--edit", type=int, metavar="MSG_ID", help="replace that message's text with stdin")
+    media.add_argument("--typing", action="store_true", help="show 'typing…' in the chat")
+    media.add_argument("--ban", type=int, metavar="USER_ID", help="ban that user from the chat")
     ap.add_argument("--caption")
+    ap.add_argument("--keyboard", metavar="JSON",
+                    help='inline buttons under the text: [[{"text":"Sì","callback_data":"y"}, ...], ...]')
     a = ap.parse_args()
     if not a.chat:
         ap.error("no --chat and no $TG_CHAT_ID")
@@ -136,22 +145,49 @@ def main():
     if a.html:
         base["parse_mode"] = "HTML"
 
+    if a.typing:
+        call(api, token, "sendChatAction", {"chat_id": a.chat, "action": "typing"})
+        print("typing ok")
+        return
+    if a.ban:
+        call(api, token, "banChatMember", {"chat_id": a.chat, "user_id": a.ban})
+        print(f"banned user={a.ban}")
+        return
     for kind in ("voice", "photo", "document"):
         path = getattr(a, kind)
         if path:
             fields = dict(base, **({"caption": a.caption} if a.caption else {}))
-            mid = call(api, token, "send" + kind.capitalize(), fields, kind, path)
-            print(f"sent id={mid}")
+            print(f"sent id={call(api, token, 'send' + kind.capitalize(), fields, kind, path)['message_id']}")
             return
+
+    markup = None
+    if a.keyboard:
+        try:
+            rows = json.loads(a.keyboard)
+            assert all(isinstance(b, dict) and "text" in b for row in rows for b in row)
+        except (ValueError, TypeError, AssertionError):
+            sys.exit('tg-send: --keyboard wants [[{"text": ..., "callback_data": ...}, ...], ...]')
+        markup = json.dumps({"inline_keyboard": rows})
 
     text = sys.stdin.read().rstrip("\n")
     if not text.strip():
-        sys.exit("tg-send: empty text on stdin, nothing sent")
-    for i, piece in enumerate(chunks(text)):
+        if not markup:
+            sys.exit("tg-send: empty text on stdin, nothing sent")
+        text = "⬇"
+    if a.edit:
+        fields = {k: v for k, v in base.items() if k != "reply_parameters"}
+        fields.update(message_id=a.edit, text=text, **({"reply_markup": markup} if markup else {}))
+        call(api, token, "editMessageText", fields)
+        print(f"edited id={a.edit}")
+        return
+    pieces = list(chunks(text))
+    for i, piece in enumerate(pieces):
         fields = dict(base, text=piece)
         if i:
             fields.pop("reply_parameters", None)
-        print(f"sent id={call(api, token, 'sendMessage', fields)}", flush=True)
+        if markup and i == len(pieces) - 1:
+            fields["reply_markup"] = markup
+        print(f"sent id={call(api, token, 'sendMessage', fields)['message_id']}", flush=True)
 
 
 if __name__ == "__main__":

@@ -5,14 +5,13 @@ Fires on every tool (matcher `*` wired in the consuming project's
 `.claude/settings.json`). Allow-list is the union of `permissions.allow` from
 that project's `.claude/settings.json` (generic rules) and
 `.claude/settings.local.json` (host-specific paths + WebFetch domains). No
-match → fast deny + Telegram DM to the operator via the bridge FIFO so a
+match → fast deny + Telegram DM to the operator via bin/tg-send so a
 blocked call surfaces instead of CC's silent interactive prompt.
 
 The hook lives in the bridge repo but is symlinkable into any consumer
 project's `.claude/hooks/`. Project resolution via `$CLAUDE_PROJECT_DIR`
 (set by Claude Code to the current session's cwd) — settings files come from
-*there*, not from the symlink target. FIFO + admin .env always live in the
-bridge, regardless of which project triggered the hook.
+*there*, not from the symlink target, and so does the admin .env.
 
 Allow-rule grammar (superset of CC native):
     <Tool>                          — bare = any use
@@ -30,12 +29,13 @@ import fnmatch
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-# Everything consumer-scoped lives in the consumer repo: settings, .env,
-# FIFO. Bridge ships only generic code. Project resolution via
+# Everything consumer-scoped lives in the consumer repo: settings, .env.
+# Bridge ships only generic code. Project resolution via
 # $CLAUDE_PROJECT_DIR (Claude Code sets it to the session cwd); fallback
 # walks up from __file__ WITHOUT .resolve() so a symlinked hook still
 # reports the consumer dir as its project.
@@ -44,7 +44,7 @@ PROJECT = Path(_cpd) if _cpd else Path(__file__).parent.parent.parent
 HERE = PROJECT / ".claude"
 SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
 ENV_FILE = PROJECT / ".env"
-BOT_FIFO = PROJECT / "bot.send"
+TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
 PROJECT_NAME = PROJECT.name or "project"
 INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "env", "sudo"}
 
@@ -91,27 +91,20 @@ def load_allow():
 
 
 def notify(text):
-    """Non-blocking FIFO write — silent if bot is down (no reader).
-
-    One SAY per admin; each admin receives the prompt as a DM.
-    Returns True if a DM was actually dispatched (admins configured AND
-    FIFO writable), False otherwise. The caller uses this to decide
-    whether to deny ("we told the operator, wait") or ask ("no Telegram
+    """DM each admin through bin/tg-send. Returns True if at least one DM left
+    (tg-send printed its receipt), False otherwise. The caller uses this to
+    decide whether to deny ("we told the operator, wait") or ask ("no Telegram
     path available, fall back to CC's interactive prompt").
     """
-    admins = admin_user_ids()
-    if not admins:
-        return False
-    try:
-        fd = os.open(str(BOT_FIFO), os.O_WRONLY | os.O_NONBLOCK)
+    sent = False
+    for a in admin_user_ids():
         try:
-            for a in admins:
-                os.write(fd, f"SAY {a} {text}\n".encode())
-        finally:
-            os.close(fd)
-        return True
-    except OSError:
-        return False
+            r = subprocess.run([str(TG_SEND), "--env", str(ENV_FILE), "--chat", str(a)],
+                               input=text, text=True, capture_output=True, timeout=15)
+            sent |= "sent id=" in r.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return sent
 
 
 def host_matches(pattern, host):
