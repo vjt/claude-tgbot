@@ -16,9 +16,12 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   CALLBACK <chat_id> <msg_id> <json_data> user=<username>
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   ERROR <stage> <detail>
+
+/bolletta is answered by the bridge itself (bolletta.py), never by the agent.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -28,7 +31,7 @@ import sys
 import time
 from pathlib import Path
 
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -38,6 +41,8 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+
+from bolletta import Bolletta
 
 # Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
@@ -55,10 +60,11 @@ ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
 
-# /start is the only command the bot interprets directly (identity bootstrap).
-# Every other slash-command flows through as a COMMAND event — the agent owns
-# the vocabulary, so adding a new command never requires a bot change.
-RESERVED_COMMANDS = {"start"}
+# The bot interprets two commands directly: /start (identity bootstrap) and
+# /bolletta (the usage, answered without the agent so it works when the tokens
+# are gone). Every other slash-command flows through as a COMMAND event — the
+# agent owns the vocabulary, so adding a new command never requires a bot change.
+RESERVED_COMMANDS = {"start", "bolletta"}
 
 
 def load_env() -> dict[str, str]:
@@ -78,6 +84,8 @@ def load_env() -> dict[str, str]:
 
 ENV = load_env()
 TOKEN = ENV.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or ""
+
+BOLLETTA = Bolletta({**os.environ, **ENV})
 
 # Optional local Bot API server (github.com/tdlib/telegram-bot-api) running
 # with --local. The cloud API refuses getFile above 20 MB; a local server
@@ -254,6 +262,44 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/bolletta — the usage, answered here: no agent, no tokens. In a group only when addressed
+    (/bolletta@thisbot): every bot there shares the same account and would answer the same thing."""
+    ok, _ = _authorize(update)
+    if not ok:
+        await _deny(update, "COMMAND")
+        return
+    m = update.effective_message
+    if not m:
+        return
+    if update.effective_chat.type != "private" and "@" not in (m.text or "").split(" ", 1)[0]:
+        return
+    text = BOLLETTA.report(await asyncio.to_thread(BOLLETTA.fetch))
+    await m.reply_text(text)
+    log("<", f"COMMAND /bolletta chat={update.effective_chat.id} {_tail(update)}")
+    log(">", f"BOLLETTA chat={update.effective_chat.id} {text!r}")
+
+
+async def _budget_warn(update: Update) -> None:
+    """A request from an admin in a private chat: say first if the budget is at risk, over, or gone
+    (rules in bolletta.py). Runs after the event is out, so the agent is never kept waiting."""
+    u, c, m = update.effective_user, update.effective_chat, update.effective_message
+    if not u or not c or not m or c.type != "private" or u.id not in ADMIN_USER_IDS:
+        return
+    try:
+        data = await asyncio.to_thread(BOLLETTA.fetch)
+        if isinstance(data, str):
+            log("*", f"bolletta fetch failed: {data}")
+            return
+        level, text = BOLLETTA.status(data)
+        if not BOLLETTA.should_warn(c.id, level):
+            return
+        await m.reply_text(text)
+        log(">", f"BUDGET chat={c.id} level={level} {text!r}")
+    except Exception as e:
+        log("*", f"bolletta warn failed: {e!r}")
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ok, reason = _authorize(update)
     if not ok:
@@ -267,6 +313,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = m.text or m.caption or ""
     emit("MSG", chat_id, msg_id, _one_line(text), _tail(update))
     log("<", f"MSG chat={chat_id} msg={msg_id} {_tail(update)} text={text[:200]!r}")
+    await _budget_warn(update)
 
 
 _BASE_FIELDS = {"message_id", "date", "chat", "from", "sender_chat", "reply_to_message", "message_thread_id",
@@ -290,6 +337,7 @@ async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = f"[{kind}]" + (f" {m.caption}" if m.caption else "")
     emit("MSG", update.effective_chat.id, m.message_id, _one_line(text), _tail(update))
     log("<", f"MSG chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} other={text[:200]!r}")
+    await _budget_warn(update)
 
 
 async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
@@ -330,6 +378,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     emit("DOCUMENT", update.effective_chat.id, m.message_id, str(path),
          *_caption_fields(m), _tail(update))
     log("<", f"DOCUMENT chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
+    await _budget_warn(update)
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -353,6 +402,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     emit("PHOTO", update.effective_chat.id, m.message_id, str(path),
          *_caption_fields(m), _tail(update))
     log("<", f"PHOTO chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
+    await _budget_warn(update)
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -381,6 +431,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     emit("VOICE", update.effective_chat.id, m.message_id, str(path),
          f"duration={media.duration or 0}", *_caption_fields(m), _tail(update))
     log("<", f"VOICE chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
+    await _budget_warn(update)
 
 
 def _parse_command(text: str) -> tuple[str, str]:
@@ -420,6 +471,7 @@ async def on_any_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _tail(update),
     )
     log("<", f"COMMAND /{name} chat={update.effective_chat.id} {_tail(update)} args={args!r}")
+    await _budget_warn(update)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -448,6 +500,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def _post_init(app: Application) -> None:
+    # Register /bolletta so Telegram autocompletes it, keeping whatever the consumer registered.
+    try:
+        cmds = list(await app.bot.get_my_commands())
+        if not any(c.command == "bolletta" for c in cmds):
+            await app.bot.set_my_commands(cmds + [BotCommand("bolletta", "uso del piano Claude e reset")])
+    except Exception as e:
+        log("*", f"set_my_commands failed: {e!r}")
     emit("READY")
     log("*", "READY")
 
@@ -477,6 +536,7 @@ def main() -> int:
     app = builder.build()
 
     app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CommandHandler("bolletta", on_bolletta))
     app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))

@@ -79,6 +79,14 @@ TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 TELEGRAM_KEEP_PENDING=1
 ```
 
+Optional, for `/bolletta` and the budget warning (see "Usage: /bolletta"):
+
+```
+TELEGRAM_TZ=Europe/Rome                          # times in the answers (default: the host's zone)
+TELEGRAM_USAGE_CREDS=~/.claude/.credentials.json  # Claude Code's OAuth credentials (default shown)
+TELEGRAM_BUDGET_PY=~/.claude/usage.py             # a file defining ceiling(reset_ts, now_ts) (default shown)
+```
+
 ### Run (manual, for testing)
 
 ```bash
@@ -129,6 +137,18 @@ ERROR        <stage>    <detail>
 A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>` after `role=` on every event: the message it answers, or the part of it the sender quoted, at most 200 characters.
 
 Text fields are JSON-encoded so newlines and quotes survive single-line emission. `caption=` appears on media events only when the sender wrote text under the attachment; it is the only place that text arrives.
+
+### Usage: `/bolletta`
+
+The bridge answers `/bolletta` itself, without an event: the Claude subscription usage (5 h session, week, per-model week) with the time to each reset, read from the endpoint Claude Code's `/usage` calls with Claude Code's OAuth token (re-read on every fetch, never refreshed: a refresh here would rotate it under the live session). No agent means no tokens, so it still answers when they are gone. It is registered with `setMyCommands` at start, added to whatever the consumer registered, so Telegram autocompletes it. In a group it answers only `/bolletta@thisbot`: every bot there runs on the same account.
+
+The same numbers drive a warning. When an admin sends anything in a private chat, after the event is out the bridge replies first with one line if the budget needs it:
+
+- week within 5 points of the budget line, or 5 h session at 80% or more: `⚠ rischi di sforare` / `⚠ token quasi finiti`;
+- week above the line: `⚠ fuori budget`;
+- 5 h session or week at 100%: `⛔ token finiti`, with when the reset comes.
+
+The budget line is `ceiling(reset_ts, now_ts)` from `TELEGRAM_BUDGET_PY`, or a straight line from 0% to 100% over the week when that file is missing. A warning repeats in the same chat once an hour while the level holds, at once when it gets worse, and on every request once the tokens are gone, since the agent cannot answer then. Publishers and viewers never get it. Usage is fetched at most every 2 minutes.
 
 ### Sending: `bin/tg-send`
 

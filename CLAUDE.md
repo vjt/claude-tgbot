@@ -132,7 +132,7 @@ Restart after `bot.py` changes: `systemctl --user restart claude-tgbot-bot.servi
 Why the bridge is shaped the way it is. Each entry captures the tradeoff so a future maintainer can judge whether the reason still applies before reverting.
 
 ### Task-agnostic transport
-The bot interprets only `/start` (identity bootstrap). Every other slash-command flows through as a `COMMAND` event — the consuming agent defines the vocabulary (`/draft`, `/publish`, anything). A new consumer-side command never requires a bot change.
+The bot interprets only `/start` (identity bootstrap) and `/bolletta` (usage, answered without the agent so it works with the tokens gone: see README "Usage: /bolletta"). Every other slash-command flows through as a `COMMAND` event — the consuming agent defines the vocabulary (`/draft`, `/publish`, anything). A new consumer-side command never requires a bot change.
 
 ### No `bot.trust` layer
 claude-ircbot carries a services-auth second-layer check because IRC nicks are spoofable. Telegram identity is numeric and BotFather-enforced, so a single `.env` allowlist on `(user_id, chat_id)` is sufficient. Don't add a second trust layer — it would duplicate the protocol-level guarantee.
