@@ -37,43 +37,10 @@ GONE = 3  # polls without the dialog, once seen, before the pane counts as havin
 def main() -> None:
     consumer = Path(sys.argv[1]).expanduser().resolve()
     hook = json.load(sys.stdin)
-    env = _env(consumer / ".env")
-    admins = [a.strip() for a in env.get("TELEGRAM_ADMIN_USER_IDS", "").split(",") if a.strip()]
-    if not admins:
-        return
     rules = always(hook)
-    pid = secrets.token_hex(8)
-    perm = consumer / "perm"
-    perm.mkdir(mode=0o700, exist_ok=True)
-    pending, answer = perm / f"{pid}.json", perm / f"{pid}.answer"
-    pending.write_text(json.dumps({"tool": hook.get("tool_name"), "at": time.time()}))
-    text = describe(hook, rules)
-    row = [{"text": "✅ sì", "callback_data": f"perm:{pid}:y"}]
-    if rules:
-        row.append({"text": "✅ sempre", "callback_data": f"perm:{pid}:a"})
-    row.append({"text": "❌ no", "callback_data": f"perm:{pid}:n"})
-    sent = {a: m for a in admins if (m := _send(consumer, a, text, "--keyboard", json.dumps([row])))}
-    deadline = time.time() + float(env.get("TELEGRAM_PERM_WAIT") or 300)
-    pane = _pane(Path(os.environ.get("CLAUDE_PROJECT_DIR") or hook.get("cwd") or "."))
-    seen = gone = 0
-    while sent and not answer.exists() and time.time() < deadline and gone < GONE:
-        time.sleep(POLL)
-        if pane:
-            up = _dialog(pane)
-            seen, gone = (1, 0) if up else (seen, gone + seen)
-    pending.unlink(missing_ok=True)  # from here a late tap is told the request has expired
-    if not answer.exists():
-        note = "🖥 deciso nel pane" if gone >= GONE else "⌛ nessuna risposta: si decide nel pane"
-        for a, m in sent.items():
-            _send(consumer, a, f"{text}\n\n→ {note}", "--edit", m)
-        return
-    got = json.loads(answer.read_text())
-    answer.unlink()
-    choice, by = got.get("choice"), got.get("by") or "?"
-    label = {"y": "✅ sì", "a": "✅ sempre", "n": "❌ no"}.get(choice, "?")
-    for a, m in sent.items():
-        if a != str(got.get("chat")):  # the bridge already marked the copy that was tapped
-            _send(consumer, a, f"{text}\n\n→ {label} ({by})", "--edit", m)
+    choice, by = ask(consumer, hook, [_rule(r) for r in rules], watch_pane=True, timeout_note="si decide nel pane")
+    if choice is None:
+        return  # no decision: the pane decides
     if choice == "n":
         decision = {"behavior": "deny", "message": f"{by} ha detto no su Telegram"}
     else:
@@ -82,6 +49,52 @@ def main() -> None:
             decision["updatedPermissions"] = [{"type": "addRules", "behavior": "allow",
                                                "destination": "localSettings", "rules": rules}]
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
+
+
+def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_note: str) -> tuple[str | None, str]:
+    """DM every admin the request with the buttons and wait for a tap: ("y" | "a" | "n", who) or (None, why)
+    with why "nodm" (no admin, or nothing left), "pane" (decided in the pane) or "timeout". Shared with
+    gate-permission.py, which has no dialog to watch: watch_pane=False."""
+    env = _env(consumer / ".env")
+    admins = [a.strip() for a in env.get("TELEGRAM_ADMIN_USER_IDS", "").split(",") if a.strip()]
+    if not admins:
+        return None, "nodm"
+    pid = secrets.token_hex(8)
+    perm = consumer / "perm"
+    perm.mkdir(mode=0o700, exist_ok=True)
+    pending, answer = perm / f"{pid}.json", perm / f"{pid}.answer"
+    pending.write_text(json.dumps({"tool": hook.get("tool_name"), "at": time.time()}))
+    text = describe(hook, shown)
+    row = [{"text": "✅ sì", "callback_data": f"perm:{pid}:y"}]
+    if shown:
+        row.append({"text": "✅ sempre", "callback_data": f"perm:{pid}:a"})
+    row.append({"text": "❌ no", "callback_data": f"perm:{pid}:n"})
+    sent = {a: m for a in admins if (m := _send(consumer, a, text, "--keyboard", json.dumps([row])))}
+    deadline = time.time() + float(env.get("TELEGRAM_PERM_WAIT") or 300)
+    pane = _pane(Path(os.environ.get("CLAUDE_PROJECT_DIR") or hook.get("cwd") or ".")) if watch_pane else None
+    seen = gone = 0
+    while sent and not answer.exists() and time.time() < deadline and gone < GONE:
+        time.sleep(POLL)
+        if pane:
+            up = _dialog(pane)
+            seen, gone = (1, 0) if up else (seen, gone + seen)
+    pending.unlink(missing_ok=True)  # from here a late tap is told the request has expired
+    if not sent:
+        return None, "nodm"
+    if not answer.exists():
+        why = "pane" if gone >= GONE else "timeout"
+        note = "🖥 deciso nel pane" if why == "pane" else f"⌛ nessuna risposta: {timeout_note}"
+        for a, m in sent.items():
+            _send(consumer, a, f"{text}\n\n→ {note}", "--edit", m)
+        return None, why
+    got = json.loads(answer.read_text())
+    answer.unlink()
+    choice, by = got.get("choice"), got.get("by") or "?"
+    label = {"y": "✅ sì", "a": "✅ sempre", "n": "❌ no"}.get(choice, "?")
+    for a, m in sent.items():
+        if a != str(got.get("chat")):  # the bridge already marked the copy that was tapped
+            _send(consumer, a, f"{text}\n\n→ {label} ({by})", "--edit", m)
+    return choice, by
 
 
 def always(hook: dict) -> list[dict]:
@@ -116,9 +129,9 @@ def _gate():
     return mod
 
 
-def describe(hook: dict, rules: list) -> str:
+def describe(hook: dict, shown: list[str]) -> str:
     """The DM: who asks, what, and what 'sempre' would store."""
-    agent = Path(hook.get("cwd") or ".").resolve().name
+    agent = Path(os.environ.get("CLAUDE_PROJECT_DIR") or hook.get("cwd") or ".").resolve().name
     tool = hook.get("tool_name") or "?"
     inp = hook.get("tool_input") or {}
     if tool == "Bash":
@@ -130,8 +143,8 @@ def describe(hook: dict, rules: list) -> str:
     else:
         what = _cut(json.dumps(inp, ensure_ascii=False))
     lines = [f"🔐 {agent} chiede il permesso: {tool}", what]
-    if rules:
-        lines.append("sempre = " + _cut(" + ".join(map(_rule, rules)), 600))
+    if shown:
+        lines.append("sempre = " + _cut(" + ".join(shown), 600))
     return "\n".join(lines)
 
 

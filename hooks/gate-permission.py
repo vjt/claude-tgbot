@@ -5,13 +5,21 @@ Fires on every tool (matcher `*` wired in the consuming project's
 `.claude/settings.json`). Allow-list is the union of `permissions.allow` from
 that project's `.claude/settings.json` (generic rules) and
 `.claude/settings.local.json` (host-specific paths + WebFetch domains). No
-match → fast deny + Telegram DM to the operator via bin/tg-send so a
-blocked call surfaces instead of CC's silent interactive prompt.
+match → every admin gets the request as a DM with buttons ✅ sì / ✅ sempre /
+❌ no (permission.py's ask(), the bridge takes the tap), and the hook waits
+for it: sì allows this call, sempre also appends the narrowest rule (shown in
+the DM) to .claude/settings.local.json, no denies. No tap within
+TELEGRAM_PERM_WAIT seconds: denied, the DM says so. No admin or no DM sent:
+"ask", Claude Code's own prompt in the pane.
+
+Optional argument: the consumer dir (its .env and perm/), when it is not the
+project dir (default).
 
 The hook lives in the bridge repo but is symlinkable into any consumer
 project's `.claude/hooks/`. Project resolution via `$CLAUDE_PROJECT_DIR`
 (set by Claude Code to the current session's cwd) — settings files come from
-*there*, not from the symlink target, and so does the admin .env.
+*there*, not from the symlink target, and so does the admin .env (unless
+the consumer dir is given).
 
 Allow-rule grammar (superset of CC native):
     <Tool>                          — bare = any use
@@ -26,10 +34,10 @@ Allow-rule grammar (superset of CC native):
     <Tool>(<key>:<value>)           — generic key:value equality on tool_input
 """
 import fnmatch
+import importlib.util
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -43,41 +51,8 @@ _cpd = os.environ.get("CLAUDE_PROJECT_DIR")
 PROJECT = Path(_cpd) if _cpd else Path(__file__).parent.parent.parent
 HERE = PROJECT / ".claude"
 SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
-ENV_FILE = PROJECT / ".env"
-TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
-PROJECT_NAME = PROJECT.name or "project"
+CONSUMER = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) > 1 else PROJECT
 INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "env", "sudo"}
-
-
-def load_env():
-    out = {}
-    try:
-        with open(ENV_FILE) as f:
-            for raw in f:
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                out[k.strip()] = v.strip().strip('"').strip("'")
-    except FileNotFoundError:
-        pass
-    return out
-
-
-def admin_user_ids():
-    """Admin user_ids receive permission-prompt DMs.
-
-    On Telegram, a user's private-chat chat_id equals their user_id, so the
-    same numeric id is both the identity and the DM target.
-    """
-    env = load_env()
-    raw = env.get("TELEGRAM_ADMIN_USER_IDS") or os.environ.get("TELEGRAM_ADMIN_USER_IDS") or ""
-    out = []
-    for part in raw.split(","):
-        part = part.strip()
-        if part:
-            out.append(part)
-    return out
 
 
 def load_allow():
@@ -90,21 +65,25 @@ def load_allow():
     return out
 
 
-def notify(text):
-    """DM each admin through bin/tg-send. Returns True if at least one DM left
-    (tg-send printed its receipt), False otherwise. The caller uses this to
-    decide whether to deny ("we told the operator, wait") or ask ("no Telegram
-    path available, fall back to CC's interactive prompt").
-    """
-    sent = False
-    for a in admin_user_ids():
-        try:
-            r = subprocess.run([str(TG_SEND), "--env", str(ENV_FILE), "--chat", str(a)],
-                               input=text, text=True, capture_output=True, timeout=15)
-            sent |= "sent id=" in r.stdout
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    return sent
+def store(rules):
+    """Append rules to the project's settings.local.json: the 'sempre' of a tap."""
+    path = HERE / "settings.local.json"
+    try:
+        cfg = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        cfg = {}
+    allow = cfg.setdefault("permissions", {}).setdefault("allow", [])
+    allow += [r for r in rules if r not in allow]
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    tmp.rename(path)
+
+
+def _permission():
+    spec = importlib.util.spec_from_file_location("permission", Path(__file__).resolve().parent / "permission.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def host_matches(pattern, host):
@@ -336,7 +315,8 @@ EXACT = {"rm", "mv", "cp", "dd", "tee", "chmod", "chown", "ln", "curl", "wget", 
 def bash_hint(simple):
     """Narrowest reasonable rule for one simple command. Leading VAR=value stay literal (vjt 2026-11-26: they
     used to become `VAR=x *`, i.e. any command); interpreters pin the script, or `-m module`; `-c code` and the
-    EXACT programs stay exact; others pin the program and a subcommand word, `*` only for what follows."""
+    EXACT programs stay exact, and so does a command with an option before its subcommand (git -C dir log); others
+    pin the program and a subcommand word, `*` only for what follows."""
     words = simple.split()
     i = 0
     while i < len(words) and ASSIGN.match(words[i]):
@@ -357,27 +337,31 @@ def bash_hint(simple):
             j += 1
         else:
             j += 1  # the script
+    elif j < len(words) and words[j].startswith("-"):
+        return simple  # an option before the subcommand (git -C dir log): `git *` would be a blank cheque
     elif j < len(words) and re.fullmatch(r"[a-z][a-z0-9-]*", words[j]):
         j += 1  # subcommand: git log, docker ps
     pinned = " ".join(words[:j])
     return pinned if j >= len(words) else f"{pinned} *"
 
 
-def hint_for(tool, tool_input, missing=()):
+def hints(tool, tool_input, missing=(), cwd=None):
+    """The rules a 'sempre' stores: the narrowest that let this call through."""
     if tool == "WebFetch":
-        h = urlparse(tool_input.get("url", "")).hostname or "?"
-        return f' — "{PROJECT_NAME}: allow WebFetch(domain:{h})"'
+        h = urlparse(tool_input.get("url", "")).hostname
+        return [f"WebFetch(domain:{h})"] if h else []
     if tool in ("Read", "Edit", "Write", "NotebookEdit"):
-        p = tool_input.get("file_path", "?")
-        return f' — "{PROJECT_NAME}: allow {tool}({p})"'
+        p = tool_input.get("file_path")
+        return [f"{tool}({p})"] if p else []
     if tool == "Bash":
-        rules = list(dict.fromkeys(f"Write({m[2:]})" if m.startswith("> ") else f"Bash({bash_hint(m)})"
-                                   for m in missing)) or ["Bash(?)"]
-        return " — " + " + ".join(f'"{PROJECT_NAME}: allow {r}"' for r in rules[:3])
+        base = cwd or str(PROJECT)
+        return list(dict.fromkeys(
+            f"Write({os.path.normpath(os.path.join(base, os.path.expanduser(m[2:])))})" if m.startswith("> ")
+            else f"Bash({bash_hint(m)})" for m in missing))
     if tool == "Skill":
-        n = tool_input.get("skill", "?")
-        return f' — "{PROJECT_NAME}: allow Skill({n})"'
-    return f' — "{PROJECT_NAME}: allow {tool}"'
+        n = tool_input.get("skill")
+        return [f"Skill({n})"] if n else []
+    return [tool]
 
 
 def main():
@@ -404,11 +388,17 @@ def main():
         }))
         return
 
-    snippet = json.dumps(tool_input, ensure_ascii=False)[:180]
-    dispatched = notify(f"[PERM] {tool} {snippet}{hint_for(tool, tool_input, missing)}")
-    if dispatched:
+    rules = hints(tool, tool_input, missing, data.get("cwd"))
+    choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="negato, va richiesto")
+    if choice in ("y", "a"):
+        if choice == "a":
+            store(rules)
+        decision, reason = "allow", f"{by} said yes on Telegram" + (", rule stored" if choice == "a" else "")
+    elif choice == "n":
+        decision, reason = "deny", f"{by} said no on Telegram"
+    elif by == "timeout":
         decision = "deny"
-        reason = f"{tool} not in allow list — asked operator via Telegram, wait for ack before retry"
+        reason = f"{tool} not in allow list and nobody answered on Telegram in time: do not retry on your own, ask"
     else:
         # No Telegram path (bridge-maintenance session, bot down, or no
         # admins). Fall back to CC's native interactive prompt rather than

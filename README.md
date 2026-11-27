@@ -226,11 +226,11 @@ Claude Code shows its dialog in the pane while the hook runs, and whichever answ
 
 The rule is narrower than Claude Code's own suggestion (for Bash a prefix, `git push:*`): built with `gate-permission.py`'s hints, it pins program and subcommand for a harmless command (`git log *`) and keeps the exact command where a `*` is a blank cheque (`rm`, `curl`, `ssh`, `sed`, `systemctl`…); one rule per simple command of a compound one; the exact file for Read/Edit/Write (as `//abs/path`: one slash is relative to the settings file), the exact domain for WebFetch, the skill for Skill. Other tools (MCP…) get Claude Code's suggestion.
 
-It suits an agent that runs on Claude Code's own rules. With `gate-permission.py` (below) wired too, the gate denies first and this hook rarely fires.
+It suits an agent that runs on Claude Code's own rules. An agent behind `gate-permission.py` (below) gets the same DM and buttons from the gate, so this hook would rarely fire there.
 
 ### Permission gate (Claude Code hook)
 
-`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, the hook denies fast and DMs every admin (`TELEGRAM_ADMIN_USER_IDS`) a `[PERM] <tool> …` line through `bin/tg-send` with the consumer's `.env`, so the blocked call appears on Telegram instead of a silent CLI prompt. Publishers are not notified.
+`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, every admin (`TELEGRAM_ADMIN_USER_IDS`) gets the request as a DM with the buttons of `permission.py` (above, same code) and the hook waits for the tap: ✅ sì allows this call, ✅ sempre also appends the narrowest rule (shown in the DM) to the project's `.claude/settings.local.json`, ❌ no denies. No tap within `TELEGRAM_PERM_WAIT` seconds: denied, the agent is told not to retry on its own, and the DM says so. No admin, or no DM left: `ask`, Claude Code's own prompt. Publishers are not asked. The `.env` and `perm/` come from the consumer dir, the project dir unless given as the argument (`python3 …/gate-permission.py /path/to/consumer`).
 
 Rule grammar, a superset of Claude Code's own:
 
@@ -253,7 +253,7 @@ Tool(key:value)                 # generic key:value equality on tool_input
 - An exact rule (no wildcard) equal to the whole command string passes as is: the operator approved that exact string.
 - A command the lexer cannot follow (unbalanced quotes or parens) matches nothing, and the operator is asked.
 
-The `[PERM]` DM suggests the narrowest rule for each missing piece: program and subcommand plus `*` (`git log *`), the script for an interpreter (`python3 script.py *`, `python3 -m module`), and the exact command for `-c` code and for programs where a `*` is a blank cheque (`rm`, `mv`, `cp`, `curl`, `ssh`, `kill`, `find`, `sed`, `awk`, `systemctl`, `docker`, `sudo`…). Leading `VAR=value` stay literal.
+The rule a ✅ sempre stores is the narrowest for each missing piece: program and subcommand plus `*` (`git log *`), the script for an interpreter (`python3 script.py *`, `python3 -m module`), and the exact command for `-c` code, for an option before the subcommand (`git -C dir log`), and for programs where a `*` is a blank cheque (`rm`, `mv`, `cp`, `curl`, `ssh`, `kill`, `find`, `sed`, `awk`, `systemctl`, `docker`, `sudo`…). Leading `VAR=value` stay literal. A write by redirection gets `Write(<absolute path>)`.
 
 Globs on paths are still fnmatch: `*` crosses spaces and slashes, so `Bash(cp /a/** /b/**)` also passes `cp /a/x /b/y /elsewhere/`. A rule narrows what the agent does by accident; it is not a sandbox.
 
