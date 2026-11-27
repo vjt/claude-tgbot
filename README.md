@@ -129,6 +129,8 @@ MARKUP_ERROR <chat_id>  <path_or_dash> <json_detail>
 ERROR        <stage>    <detail>
 ```
 
+A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>` after `role=` on every event: the message it answers, or the part of it the sender quoted, at most 200 characters.
+
 Text fields are JSON-encoded so newlines and quotes survive single-line emission. `caption=` appears on media events only when the sender wrote text under the attachment; it is the only place that text arrives.
 
 ### FIFO verbs

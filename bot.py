@@ -214,10 +214,19 @@ def _username_of(update: Update) -> str:
 
 
 def _tail(update: Update) -> str:
-    """Common trailing fields for emitted events: user + role."""
+    """Common trailing fields for emitted events: user + role, and for a reply the message it answers:
+    reply_to=<msg_id> reply_from=<username> reply_text=<json, the quoted part if any, at most 200 chars>.
+    Without them the agent cannot tell which of its messages a reply is about."""
     u = update.effective_user
     role = _role_of(u.id) if u else "none"
-    return f"user={_username_of(update)} role={role}"
+    tail = f"user={_username_of(update)} role={role}"
+    m = update.effective_message
+    rt = m.reply_to_message if m else None
+    if rt:
+        who = (rt.from_user.username or rt.from_user.first_name) if rt.from_user else "?"
+        quoted = m.quote.text if m.quote else (rt.text or rt.caption or "")
+        tail += f" reply_to={rt.message_id} reply_from={who} reply_text={_one_line(quoted[:200])}"
+    return tail
 
 
 def _one_line(s: str | None) -> str:
