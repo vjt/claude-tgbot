@@ -164,6 +164,8 @@ When a prompt carries bridge events, each message gets a 👀 reaction (the agen
 
 `/stop` is answered by the bridge, for admins and publishers: whoever waits on an answer that does not come. It finds the tmux pane running `claude` in `TELEGRAM_AGENT_DIR` (exact match, nothing else: it must never hit another agent) and sends it Esc, only while the pane shows "esc to interrupt": an Esc to an idle prompt is not harmless, two of them open the rewind menu.
 
+`/status`, also answered by the bridge, for anyone allowed: whether the agent is working (and for how long, from Claude Code's spinner line) or idle, how many messages sent to it have no 👀 yet (only with the turn hook), and, when the tokens are gone, until when. The spinner's text, which names the agent's current task, goes to admins only. No `claude` pane in `TELEGRAM_AGENT_DIR` = "agente non trovato": the session is down.
+
 ### Sending: `bin/tg-send`
 
 The bot only receives; every send goes through `bin/tg-send`. It calls the Bot API directly (the bridge need not be running), needs only system `python3`, retries network errors, 5xx and 429 for about a minute, and prints `sent id=<n>` for each message that left (`edited id=<n>` for an edit). No receipt = not sent, and the exit status is non-zero. Bot and server come from the consumer `.env` (`--env`, or `$CLAUDE_TGBOT_CONSUMER_DIR/.env`); a bot outside a consumer: `--token-file` and `--api`. `--chat` defaults to `$TG_CHAT_ID`.

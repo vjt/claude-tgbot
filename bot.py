@@ -17,7 +17,7 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   ERROR <stage> <detail>
 
-/bolletta and /stop are answered by the bridge itself, never by the agent.
+/bolletta, /stop and /status are answered by the bridge itself, never by the agent.
 """
 from __future__ import annotations
 
@@ -25,11 +25,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from telegram import BotCommand, Update
@@ -43,7 +45,7 @@ from telegram.ext import (
     filters,
 )
 
-from bolletta import Bolletta
+from bolletta import OK, OUT, Bolletta
 
 # Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
@@ -61,16 +63,23 @@ ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
 
-# The bot interprets three commands directly: /start (identity bootstrap),
-# /bolletta (the usage) and /stop (interrupt the agent's turn): the last two
-# without the agent, so they work when it is busy or out of tokens. Every other
-# slash-command flows through as a COMMAND event — the agent owns the
-# vocabulary, so adding a new command never requires a bot change.
-RESERVED_COMMANDS = {"start", "bolletta", "stop"}
+# The bot interprets four commands directly: /start (identity bootstrap),
+# /bolletta (the usage), /stop (interrupt the agent's turn) and /status (is it
+# working, what is queued): the last three without the agent, so they work when
+# it is busy or out of tokens. Every other slash-command flows through as a
+# COMMAND event — the agent owns the vocabulary, so adding a new command never
+# requires a bot change.
+RESERVED_COMMANDS = {"start", "bolletta", "stop", "status"}
 # hooks/turn.py writes this while the agent works on a Telegram request: the
 # bridge shows 'typing…' in the chats it lists, for at most BUSY_MAX seconds.
 BUSY_FILE = CONSUMER_DIR / "busy.json"
 BUSY_MAX = 1800
+# hooks/turn.py lists there the messages the agent has seen; /status counts the
+# ones sent to the agent and not in it yet.
+REACTED_FILE = CONSUMER_DIR / "reacted.json"
+EMITTED: deque[str] = deque(maxlen=200)  # "chat:msg" of every event sent to the agent
+# Claude Code's spinner line while it works: "✻ Elucidating… (14s · ↓ 804 tokens)".
+SPINNER = re.compile(r"^\s*\S\s+(.+?…)\s+\(([^·)]+)", re.M)
 
 
 def load_env() -> dict[str, str]:
@@ -304,17 +313,32 @@ def _agent_pane() -> str | None:
     return None
 
 
-def _stop_agent() -> str:
-    """Esc to the agent's pane, only while it works: Claude Code shows 'esc to interrupt' at the bottom
-    then. An Esc to an idle prompt is not harmless, two of them open the rewind menu."""
+def _agent_screen() -> tuple[str | None, str]:
+    """The agent's pane and what it shows now (empty if unreadable)."""
     pane = _agent_pane()
     if not pane:
-        return "⏹ non trovo l'agente: nessun claude in tmux in quella cartella"
+        return None, ""
     try:
-        screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", pane],
-                                capture_output=True, text=True, timeout=5).stdout
-        if "esc to interrupt" not in "\n".join(screen.rstrip().splitlines()[-6:]):
-            return "⏹ l'agente non sta lavorando, niente da fermare"
+        return pane, subprocess.run(["tmux", "capture-pane", "-p", "-t", pane],
+                                    capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return pane, ""
+
+
+def _working(screen: str) -> bool:
+    """Claude Code shows 'esc to interrupt' at the bottom while a turn runs."""
+    return "esc to interrupt" in "\n".join(screen.rstrip().splitlines()[-6:])
+
+
+def _stop_agent() -> str:
+    """Esc to the agent's pane, only while it works: an Esc to an idle prompt is not harmless, two of
+    them open the rewind menu."""
+    pane, screen = _agent_screen()
+    if not pane:
+        return "⏹ non trovo l'agente: nessun claude in tmux in quella cartella"
+    if not _working(screen):
+        return "⏹ l'agente non sta lavorando, niente da fermare"
+    try:
         subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"], timeout=5, check=True)
     except (OSError, subprocess.SubprocessError) as e:
         return f"⏹ non riesco a fermarlo ({type(e).__name__})"
@@ -339,6 +363,48 @@ async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     log(">", f"STOP chat={update.effective_chat.id} {text!r}")
 
 
+def _status_text(admin: bool) -> str:
+    """Working or idle, for how long, how many messages wait. The spinner's text (the agent's current
+    task, which can name anything it works on) only to admins."""
+    pane, screen = _agent_screen()
+    if not pane:
+        return "🔴 agente non trovato: nessun claude in tmux in quella cartella"
+    if _working(screen):
+        found = SPINNER.findall(screen)
+        what, took = found[-1] if found else ("", "?")
+        text = f"🟡 sta lavorando da {took.strip()}" + (f": {what}" if admin and what else "")
+    else:
+        text = "🟢 fermo, in attesa"
+    try:
+        seen = set(json.loads(REACTED_FILE.read_text())["ids"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return text  # no turn hook: nothing to count against
+    queued = sum(1 for k in EMITTED if k not in seen)
+    return text + (f"\n📥 in coda: {queued} {'messaggio' if queued == 1 else 'messaggi'}" if queued else "")
+
+
+async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/status — is the agent working, how many messages wait; and, when the tokens are gone, until
+    when. Answered here, so it answers when the agent cannot."""
+    ok, _ = _authorize(update)
+    if not ok:
+        await _deny(update, "COMMAND")
+        return
+    m = update.effective_message
+    if not m:
+        return
+    admin = update.effective_user.id in ADMIN_USER_IDS
+    text = await asyncio.to_thread(_status_text, admin)
+    data = await asyncio.to_thread(BOLLETTA.fetch)
+    if not isinstance(data, str):
+        level, warn = BOLLETTA.status(data)
+        if level == OUT or (admin and level != OK):
+            text += "\n" + warn
+    await m.reply_text(text)
+    log("<", f"COMMAND /status chat={update.effective_chat.id} {_tail(update)}")
+    log(">", f"STATUS chat={update.effective_chat.id} {text!r}")
+
+
 async def _typing_loop(app: Application) -> None:
     while True:
         await asyncio.sleep(4)  # Telegram shows 'typing…' for 5 s
@@ -356,10 +422,13 @@ async def _typing_loop(app: Application) -> None:
                 pass
 
 
-async def _budget_warn(update: Update) -> None:
-    """A request from an admin in a private chat: say first if the budget is at risk, over, or gone
-    (rules in bolletta.py). Runs after the event is out, so the agent is never kept waiting."""
+async def _after_event(update: Update) -> None:
+    """An event is out to the agent: note it for /status, then, for a request from an admin in a private
+    chat, say first if the budget is at risk, over, or gone (rules in bolletta.py). Runs after the
+    emit, so the agent is never kept waiting."""
     u, c, m = update.effective_user, update.effective_chat, update.effective_message
+    if c and m:
+        EMITTED.append(f"{c.id}:{m.message_id}")
     if not u or not c or not m or c.type != "private" or u.id not in ADMIN_USER_IDS:
         return
     try:
@@ -389,7 +458,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = m.text or m.caption or ""
     emit("MSG", chat_id, msg_id, _one_line(text), _tail(update))
     log("<", f"MSG chat={chat_id} msg={msg_id} {_tail(update)} text={text[:200]!r}")
-    await _budget_warn(update)
+    await _after_event(update)
 
 
 _BASE_FIELDS = {"message_id", "date", "chat", "from", "sender_chat", "reply_to_message", "message_thread_id",
@@ -413,7 +482,7 @@ async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = f"[{kind}]" + (f" {m.caption}" if m.caption else "")
     emit("MSG", update.effective_chat.id, m.message_id, _one_line(text), _tail(update))
     log("<", f"MSG chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} other={text[:200]!r}")
-    await _budget_warn(update)
+    await _after_event(update)
 
 
 async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
@@ -454,7 +523,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     emit("DOCUMENT", update.effective_chat.id, m.message_id, str(path),
          *_caption_fields(m), _tail(update))
     log("<", f"DOCUMENT chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
-    await _budget_warn(update)
+    await _after_event(update)
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -478,7 +547,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     emit("PHOTO", update.effective_chat.id, m.message_id, str(path),
          *_caption_fields(m), _tail(update))
     log("<", f"PHOTO chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
-    await _budget_warn(update)
+    await _after_event(update)
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -507,7 +576,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     emit("VOICE", update.effective_chat.id, m.message_id, str(path),
          f"duration={media.duration or 0}", *_caption_fields(m), _tail(update))
     log("<", f"VOICE chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} path={path}{_caption_log(m)}")
-    await _budget_warn(update)
+    await _after_event(update)
 
 
 def _parse_command(text: str) -> tuple[str, str]:
@@ -547,7 +616,7 @@ async def on_any_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _tail(update),
     )
     log("<", f"COMMAND /{name} chat={update.effective_chat.id} {_tail(update)} args={args!r}")
-    await _budget_warn(update)
+    await _after_event(update)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -581,7 +650,8 @@ async def _post_init(app: Application) -> None:
         cmds = list(await app.bot.get_my_commands())
         have = {c.command for c in cmds}
         ours = [BotCommand("bolletta", "uso del piano Claude e reset"),
-                BotCommand("stop", "ferma il turno dell'agente")]
+                BotCommand("stop", "ferma il turno dell'agente"),
+                BotCommand("status", "l'agente sta lavorando? cosa c'è in coda")]
         if any(c.command not in have for c in ours):
             await app.bot.set_my_commands(cmds + [c for c in ours if c.command not in have])
     except Exception as e:
@@ -618,6 +688,7 @@ def main() -> int:
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("bolletta", on_bolletta))
     app.add_handler(CommandHandler("stop", on_stop))
+    app.add_handler(CommandHandler("status", on_status))
     app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
