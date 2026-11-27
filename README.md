@@ -215,7 +215,7 @@ A watch added or removed there starts or stops within seconds. A bring-up skill 
 
 ### Permission dialogs on Telegram: `hooks/permission.py`
 
-A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the agent's bot with the request and buttons ✅ sì (this once), ✅ sempre (also store the rule Claude Code suggests, which the DM shows; it lands where Claude Code says, usually `.claude/settings.local.json`) and ❌ no. The bridge takes the tap itself (no `CALLBACK` event, no tokens; only an admin's tap counts), writes it to `<consumer>/perm/<id>.answer`, and marks the message with who decided what. The hook answers Claude Code and the agent goes on with nobody at its pane.
+A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the agent's bot with the request and buttons ✅ sì (this once), ✅ sempre (also store a rule, shown in the DM, in `.claude/settings.local.json`) and ❌ no. The bridge takes the tap itself (no `CALLBACK` event, no tokens; only an admin's tap counts), writes it to `<consumer>/perm/<id>.answer`, and marks the message with who decided what. The hook answers Claude Code and the agent goes on with nobody at its pane.
 
 ```json
 "PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600,
@@ -223,6 +223,8 @@ A `PermissionRequest` hook: when Claude Code is about to ask for a permission, e
 ```
 
 Claude Code shows its dialog in the pane while the hook runs, and whichever answers first decides; it also fires for subagents' requests. It does not stop the hook when the pane answers, so the hook watches the pane (the `claude` whose cwd is `$CLAUDE_PROJECT_DIR`): dialog gone = decided there, and the DM says so. No tap within `TELEGRAM_PERM_WAIT` seconds (consumer `.env`, default 300), no admin, or no DM sent: the hook says nothing and only the pane decides. The `timeout` must outlast the wait. Add `perm/` to the consumer's `.gitignore` if the consumer dir is a repo.
+
+The rule is narrower than Claude Code's own suggestion (for Bash a prefix, `git push:*`): built with `gate-permission.py`'s hints, it pins program and subcommand for a harmless command (`git log *`) and keeps the exact command where a `*` is a blank cheque (`rm`, `curl`, `ssh`, `sed`, `systemctl`…); one rule per simple command of a compound one; the exact file for Read/Edit/Write (as `//abs/path`: one slash is relative to the settings file), the exact domain for WebFetch, the skill for Skill. Other tools (MCP…) get Claude Code's suggestion.
 
 It suits an agent that runs on Claude Code's own rules. With `gate-permission.py` (below) wired too, the gate denies first and this hook rarely fires.
 

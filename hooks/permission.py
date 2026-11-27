@@ -2,8 +2,11 @@
 """permission.py — Claude Code PermissionRequest hook: the permission dialog also goes to Telegram.
 
 When Claude Code is about to ask for a permission, every admin of the consumer gets a DM from the
-agent's bot with the request and buttons: ✅ sì (this once), ✅ sempre (also store the rule Claude Code
-suggests, shown in the message), ❌ no. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
+agent's bot with the request and buttons: ✅ sì (this once), ✅ sempre (also store a rule, shown in the
+message, in .claude/settings.local.json), ❌ no. The rule is narrower than the one Claude Code suggests (a
+prefix, `git push:*`): built like gate-permission.py's hints, program and subcommand for a harmless
+command (`git log *`), the exact command where a `*` is a blank cheque (rm, curl, ssh, sed, systemctl…),
+the exact file, the exact domain. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
 this hook waits for it and answers Claude Code, so the agent goes on with nobody at its pane.
 The dialog stays in the pane meanwhile (Claude Code runs the hook alongside it, measured 2026-11-27), and
 whichever answers first decides. Claude Code does not stop the hook when the pane answers, so the hook
@@ -14,6 +17,7 @@ Wire it in the agent's .claude/settings.json; the timeout must outlast the wait:
     "PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600,
         "command": "python3 ~/code/claude-tgbot/hooks/permission.py /path/to/consumer"}]}]
 """
+import importlib.util
 import json
 import os
 import re
@@ -37,15 +41,15 @@ def main() -> None:
     admins = [a.strip() for a in env.get("TELEGRAM_ADMIN_USER_IDS", "").split(",") if a.strip()]
     if not admins:
         return
-    suggestions = hook.get("permission_suggestions") or []
+    rules = always(hook)
     pid = secrets.token_hex(8)
     perm = consumer / "perm"
     perm.mkdir(mode=0o700, exist_ok=True)
     pending, answer = perm / f"{pid}.json", perm / f"{pid}.answer"
     pending.write_text(json.dumps({"tool": hook.get("tool_name"), "at": time.time()}))
-    text = describe(hook, suggestions)
+    text = describe(hook, rules)
     row = [{"text": "✅ sì", "callback_data": f"perm:{pid}:y"}]
-    if suggestions:
+    if rules:
         row.append({"text": "✅ sempre", "callback_data": f"perm:{pid}:a"})
     row.append({"text": "❌ no", "callback_data": f"perm:{pid}:n"})
     sent = {a: m for a in admins if (m := _send(consumer, a, text, "--keyboard", json.dumps([row])))}
@@ -74,12 +78,45 @@ def main() -> None:
         decision = {"behavior": "deny", "message": f"{by} ha detto no su Telegram"}
     else:
         decision = {"behavior": "allow"}
-        if choice == "a" and suggestions:
-            decision["updatedPermissions"] = suggestions
+        if choice == "a" and rules:
+            decision["updatedPermissions"] = [{"type": "addRules", "behavior": "allow",
+                                               "destination": "localSettings", "rules": rules}]
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
 
 
-def describe(hook: dict, suggestions: list) -> str:
+def always(hook: dict) -> list[dict]:
+    """The rules 'sempre' stores, as Claude Code's {toolName, ruleContent}. Claude Code's own suggestions only
+    for a tool this does not know (MCP, Skill…)."""
+    tool = hook.get("tool_name") or ""
+    inp = hook.get("tool_input") or {}
+    if tool == "Bash" and inp.get("command"):
+        gate = _gate()
+        cmd = inp["command"]
+        segs = gate.split_command(cmd)
+        if segs is None:  # the lexer cannot follow it: only the exact string
+            return [{"toolName": "Bash", "ruleContent": cmd}]
+        texts = [p[0] for p in map(gate._simple, segs) if p and p[0]]
+        return [{"toolName": "Bash", "ruleContent": r} for r in dict.fromkeys(map(gate.bash_hint, texts))]
+    if tool == "WebFetch" and inp.get("url"):
+        from urllib.parse import urlparse
+        host = urlparse(inp["url"]).hostname
+        return [{"toolName": "WebFetch", "ruleContent": f"domain:{host}"}] if host else []
+    if tool in ("Read", "Edit", "Write", "NotebookEdit") and inp.get("file_path", "").startswith("/"):
+        return [{"toolName": tool, "ruleContent": "/" + inp["file_path"]}]  # //abs: a single / is relative to the settings file
+    if tool == "Skill" and inp.get("skill"):
+        return [{"toolName": "Skill", "ruleContent": inp["skill"]}]
+    return [r for s in hook.get("permission_suggestions") or [] if s.get("type") == "addRules"
+            and s.get("behavior") == "allow" for r in s.get("rules") or []]
+
+
+def _gate():
+    spec = importlib.util.spec_from_file_location("gate_permission", Path(__file__).resolve().parent / "gate-permission.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def describe(hook: dict, rules: list) -> str:
     """The DM: who asks, what, and what 'sempre' would store."""
     agent = Path(hook.get("cwd") or ".").resolve().name
     tool = hook.get("tool_name") or "?"
@@ -93,11 +130,8 @@ def describe(hook: dict, suggestions: list) -> str:
     else:
         what = _cut(json.dumps(inp, ensure_ascii=False))
     lines = [f"🔐 {agent} chiede il permesso: {tool}", what]
-    rules = [_rule(r) for s in suggestions if s.get("type") == "addRules" for r in s.get("rules") or []]
     if rules:
-        lines.append("sempre = " + ", ".join(rules) + f" in {suggestions[0].get('destination', '?')}")
-    elif suggestions:
-        lines.append("sempre = " + _cut(json.dumps(suggestions, ensure_ascii=False), 300))
+        lines.append("sempre = " + _cut(" + ".join(map(_rule, rules)), 600))
     return "\n".join(lines)
 
 
