@@ -17,7 +17,7 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   ERROR <stage> <detail>
 
-/bolletta is answered by the bridge itself (bolletta.py), never by the agent.
+/bolletta and /stop are answered by the bridge itself, never by the agent.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -60,11 +61,16 @@ ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
 
-# The bot interprets two commands directly: /start (identity bootstrap) and
-# /bolletta (the usage, answered without the agent so it works when the tokens
-# are gone). Every other slash-command flows through as a COMMAND event — the
-# agent owns the vocabulary, so adding a new command never requires a bot change.
-RESERVED_COMMANDS = {"start", "bolletta"}
+# The bot interprets three commands directly: /start (identity bootstrap),
+# /bolletta (the usage) and /stop (interrupt the agent's turn): the last two
+# without the agent, so they work when it is busy or out of tokens. Every other
+# slash-command flows through as a COMMAND event — the agent owns the
+# vocabulary, so adding a new command never requires a bot change.
+RESERVED_COMMANDS = {"start", "bolletta", "stop"}
+# hooks/turn.py writes this while the agent works on a Telegram request: the
+# bridge shows 'typing…' in the chats it lists, for at most BUSY_MAX seconds.
+BUSY_FILE = CONSUMER_DIR / "busy.json"
+BUSY_MAX = 1800
 
 
 def load_env() -> dict[str, str]:
@@ -86,6 +92,8 @@ ENV = load_env()
 TOKEN = ENV.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or ""
 
 BOLLETTA = Bolletta({**os.environ, **ENV})
+# Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
+AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
 
 # Optional local Bot API server (github.com/tdlib/telegram-bot-api) running
 # with --local. The cloud API refuses getFile above 20 MB; a local server
@@ -278,6 +286,74 @@ async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await m.reply_text(text)
     log("<", f"COMMAND /bolletta chat={update.effective_chat.id} {_tail(update)}")
     log(">", f"BOLLETTA chat={update.effective_chat.id} {text!r}")
+
+
+def _agent_pane() -> str | None:
+    """The tmux pane running claude in AGENT_DIR. Exact match only, no fallback like the aup_watchdog's:
+    /stop must never hit another agent."""
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-a", "-F",
+                              "#{pane_id}\t#{pane_current_command}\t#{pane_current_path}"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        pane, cmd, cwd = (line.split("\t") + ["", ""])[:3]
+        if cmd == "claude" and cwd and Path(cwd).resolve() == AGENT_DIR:
+            return pane
+    return None
+
+
+def _stop_agent() -> str:
+    """Esc to the agent's pane, only while it works: Claude Code shows 'esc to interrupt' at the bottom
+    then. An Esc to an idle prompt is not harmless, two of them open the rewind menu."""
+    pane = _agent_pane()
+    if not pane:
+        return "⏹ non trovo l'agente: nessun claude in tmux in quella cartella"
+    try:
+        screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", pane],
+                                capture_output=True, text=True, timeout=5).stdout
+        if "esc to interrupt" not in "\n".join(screen.rstrip().splitlines()[-6:]):
+            return "⏹ l'agente non sta lavorando, niente da fermare"
+        subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"], timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"⏹ non riesco a fermarlo ({type(e).__name__})"
+    BUSY_FILE.unlink(missing_ok=True)
+    return "⏹ fermato"
+
+
+async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/stop — interrupt the agent's turn. Admins and publishers: whoever is waiting on an answer that
+    does not come (vjt, 2026-11-27). Viewers carry no authority."""
+    ok, _ = _authorize(update)
+    if not ok:
+        await _deny(update, "COMMAND")
+        return
+    m = update.effective_message
+    if not m:
+        return
+    role = _role_of(update.effective_user.id)
+    text = await asyncio.to_thread(_stop_agent) if role in ("admin", "publisher") else "⏹ non puoi fermarlo"
+    await m.reply_text(text)
+    log("<", f"COMMAND /stop chat={update.effective_chat.id} {_tail(update)}")
+    log(">", f"STOP chat={update.effective_chat.id} {text!r}")
+
+
+async def _typing_loop(app: Application) -> None:
+    while True:
+        await asyncio.sleep(4)  # Telegram shows 'typing…' for 5 s
+        try:
+            busy = json.loads(BUSY_FILE.read_text())
+        except (OSError, ValueError):
+            continue
+        if time.time() - busy.get("since", 0) > BUSY_MAX:
+            BUSY_FILE.unlink(missing_ok=True)
+            continue
+        for chat in busy.get("chats", []):
+            try:
+                await app.bot.send_chat_action(int(chat), "typing")
+            except Exception:
+                pass
 
 
 async def _budget_warn(update: Update) -> None:
@@ -503,10 +579,14 @@ async def _post_init(app: Application) -> None:
     # Register /bolletta so Telegram autocompletes it, keeping whatever the consumer registered.
     try:
         cmds = list(await app.bot.get_my_commands())
-        if not any(c.command == "bolletta" for c in cmds):
-            await app.bot.set_my_commands(cmds + [BotCommand("bolletta", "uso del piano Claude e reset")])
+        have = {c.command for c in cmds}
+        ours = [BotCommand("bolletta", "uso del piano Claude e reset"),
+                BotCommand("stop", "ferma il turno dell'agente")]
+        if any(c.command not in have for c in ours):
+            await app.bot.set_my_commands(cmds + [c for c in ours if c.command not in have])
     except Exception as e:
         log("*", f"set_my_commands failed: {e!r}")
+    app.create_task(_typing_loop(app))
     emit("READY")
     log("*", "READY")
 
@@ -537,6 +617,7 @@ def main() -> int:
 
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("bolletta", on_bolletta))
+    app.add_handler(CommandHandler("stop", on_stop))
     app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))

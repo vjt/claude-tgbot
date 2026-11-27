@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""turn.py — Claude Code hook: show on Telegram what the agent has seen and when it is working.
+
+UserPromptSubmit: every bridge event in the prompt (`MSG|VOICE|PHOTO|DOCUMENT|COMMAND <chat> <msg>`) gets
+a 👀 reaction, so the sender knows the agent has it, and its chat goes into <consumer>/busy.json: the
+bridge shows 'typing…' there while that file exists (at most 30 min, in case a turn dies).
+Stop: the events that reached the agent mid-turn (they are in the transcript, never in a prompt) get
+their 👀 now, and busy.json goes.
+
+Wire it in the agent's .claude/settings.json, on both events:
+    {"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}
+
+It never holds the turn up: the reactions leave from a detached child, it prints nothing (a
+UserPromptSubmit hook's stdout would land in the agent's context), and every error is swallowed.
+"""
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+EVENT = re.compile(r"(?:^|\] |\\n|>)(?:MSG|VOICE|PHOTO|DOCUMENT|COMMAND) (-?\d+) (\d+) ", re.M)
+TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
+TAIL = 512 * 1024  # transcript bytes scanned at Stop
+KEEP = 500  # reacted messages remembered, so none gets a second call
+
+
+def main() -> None:
+    if len(sys.argv) > 2 and sys.argv[1] == "--react":
+        return react_now(Path(sys.argv[2]), json.loads(sys.argv[3]))
+    consumer = Path(sys.argv[1]).expanduser().resolve()
+    hook = json.load(sys.stdin)
+    busy = consumer / "busy.json"
+    if hook.get("hook_event_name") == "UserPromptSubmit":
+        found = EVENT.findall(hook.get("prompt") or "")
+        if not found:
+            return
+        chats = sorted({c for c, _ in found} | set(_read(busy).get("chats", [])))
+        busy.write_text(json.dumps({"since": time.time(), "chats": chats}))
+    else:  # Stop
+        busy.unlink(missing_ok=True)
+        found = EVENT.findall(_tail(hook.get("transcript_path")))
+    seen_f = consumer / "reacted.json"
+    seen = _read(seen_f).get("ids", [])
+    new = [f"{c}:{m}" for c, m in dict.fromkeys(found) if f"{c}:{m}" not in seen]
+    if not new:
+        return
+    seen_f.write_text(json.dumps({"ids": (seen + new)[-KEEP:]}))
+    subprocess.Popen([sys.executable, __file__, "--react", str(consumer), json.dumps(new)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def react_now(consumer: Path, ids: list[str]) -> None:
+    for key in ids:
+        chat, msg = key.rsplit(":", 1)
+        subprocess.run([sys.executable, str(TG_SEND), "--env", str(consumer / ".env"), "--chat", chat,
+                        "--react", msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+
+
+def _read(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _tail(path: str | None) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - TAIL))
+            return f.read().decode("utf-8", "ignore")
+    except (OSError, TypeError):
+        return ""
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass

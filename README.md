@@ -85,6 +85,7 @@ Optional, for `/bolletta` and the budget warning (see "Usage: /bolletta"):
 TELEGRAM_TZ=Europe/Rome                          # times in the answers (default: the host's zone)
 TELEGRAM_USAGE_CREDS=~/.claude/.credentials.json  # Claude Code's OAuth credentials (default shown)
 TELEGRAM_BUDGET_PY=~/.claude/usage.py             # a file defining ceiling(reset_ts, now_ts) (default shown)
+TELEGRAM_AGENT_DIR=/path/to/agent                # where the agent's claude runs, for /stop (default: the consumer dir)
 ```
 
 ### Run (manual, for testing)
@@ -149,6 +150,19 @@ The same numbers drive a warning. When an admin sends anything in a private chat
 - 5 h session or week at 100%: `⛔ token finiti`, with when the reset comes.
 
 The budget line is `ceiling(reset_ts, now_ts)` from `TELEGRAM_BUDGET_PY`, or a straight line from 0% to 100% over the week when that file is missing. A warning repeats in the same chat once an hour while the level holds, at once when it gets worse, and on every request once the tokens are gone, since the agent cannot answer then. Publishers and viewers never get it. Usage is fetched at most every 2 minutes.
+
+### Typing, 👀 and `/stop`
+
+`hooks/turn.py` is a Claude Code hook for the agent's `.claude/settings.json`, on `UserPromptSubmit` and `Stop`, with the consumer dir as its argument:
+
+```json
+"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}]}],
+"Stop":             [{"hooks": [{"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}]}]
+```
+
+When a prompt carries bridge events, each message gets a 👀 reaction (the agent has it; the ones without are still queued) and its chat goes into `<consumer>/busy.json`. The bridge shows "typing…" in those chats while the file exists, for at most 30 minutes. At `Stop` the file goes, and the messages that reached the agent mid-turn (in the transcript, never in a prompt) get their 👀. The hook prints nothing and sends from a detached child, so it never holds the turn up. Add `busy.json` and `reacted.json` to the consumer's `.gitignore` if the consumer dir is a repo.
+
+`/stop` is answered by the bridge, for admins and publishers: whoever waits on an answer that does not come. It finds the tmux pane running `claude` in `TELEGRAM_AGENT_DIR` (exact match, nothing else: it must never hit another agent) and sends it Esc, only while the pane shows "esc to interrupt": an Esc to an idle prompt is not harmless, two of them open the rewind menu.
 
 ### Sending: `bin/tg-send`
 

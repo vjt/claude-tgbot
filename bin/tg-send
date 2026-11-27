@@ -13,6 +13,7 @@ the exit status is non-zero.
     tg-send --chat <id> --keyboard '[[{"text":"Sì","callback_data":"y"}]]' < text   buttons (CALLBACK events)
     tg-send --chat <id> --edit <msg_id> < text     replace a message's text (prints `edited id=N`)
     tg-send --chat <id> --typing                   'typing…' indicator
+    tg-send --chat <id> --react <msg_id> [--emoji 👀]   put a reaction on a message (prints `reacted id=N`)
     tg-send --chat <id> --ban <user_id>            ban from the group
 
 Bot and server come from the consumer's .env (TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_API_URL): --env <file>,
@@ -123,6 +124,8 @@ def main():
     media.add_argument("--edit", type=int, metavar="MSG_ID", help="replace that message's text with stdin")
     media.add_argument("--typing", action="store_true", help="show 'typing…' in the chat")
     media.add_argument("--ban", type=int, metavar="USER_ID", help="ban that user from the chat")
+    media.add_argument("--react", type=int, metavar="MSG_ID", help="put a reaction (--emoji) on that message")
+    ap.add_argument("--emoji", default="👀")
     ap.add_argument("--caption")
     ap.add_argument("--keyboard", metavar="JSON",
                     help='inline buttons under the text: [[{"text":"Sì","callback_data":"y"}, ...], ...]')
@@ -148,6 +151,11 @@ def main():
     if a.typing:
         call(api, token, "sendChatAction", {"chat_id": a.chat, "action": "typing"})
         print("typing ok")
+        return
+    if a.react:
+        call(api, token, "setMessageReaction", {"chat_id": a.chat, "message_id": a.react,
+                                                "reaction": json.dumps([{"type": "emoji", "emoji": a.emoji}])})
+        print(f"reacted id={a.react}")
         return
     if a.ban:
         call(api, token, "banChatMember", {"chat_id": a.chat, "user_id": a.ban})
