@@ -65,6 +65,18 @@ cp ~/code/claude-tgbot/.env.example .env
 $EDITOR .env
 ```
 
+### Sending from scripts: `bin/tg-send`
+
+The one way to send for every consumer and script. It calls the Bot API directly (the bridge need not be running), needs only system `python3`, retries network errors, 5xx and 429, and prints `sent id=<n>` for each message that left (no line = it did not leave, non-zero exit). Bot and server come from the consumer `.env` (`--env`, or `$CLAUDE_TGBOT_CONSUMER_DIR/.env`); a bot outside a consumer: `--token-file` and `--api`.
+
+```
+bin/tg-send --env /path/to/consumer/.env --chat <id> < text.txt
+bin/tg-send --chat <id> --reply-to <msg_id> < text.txt
+bin/tg-send --chat <id> --voice reply.ogg --caption "..."     # also --photo, --document; --html for parse_mode HTML
+```
+
+The FIFO verbs below stay for what only the live bridge can do (keyboards, edits, the permission-prompt DMs).
+
 ### .env (in the consumer repo)
 
 ```

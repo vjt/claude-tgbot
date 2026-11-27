@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""tg-send — send one Telegram message, synchronously, and say whether it left.
+
+The one way to send for every consumer and script: it calls the Bot API directly, so it works whether or
+not the bridge (bot.py) is running, and it does not depend on python-telegram-bot (system python3 is
+enough). Prints `sent id=<message_id>` for each message that left; no such line = it did NOT leave, and
+the exit status is non-zero.
+
+    tg-send --chat <id> < text                     text from stdin, split at 4096 characters
+    tg-send --chat <id> --reply-to <msg_id> < text
+    tg-send --chat <id> --voice reply.ogg [--caption "..."]   also --photo, --document
+    tg-send --chat <id> --html < text              parse_mode HTML
+
+Bot and server come from the consumer's .env (TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_API_URL): --env <file>,
+or $CLAUDE_TGBOT_CONSUMER_DIR/.env. A bot outside a consumer: --token-file <file> [--api <url>]. --chat
+defaults to $TG_CHAT_ID.
+
+Network errors, 5xx and 429 are retried (429 waits the retry_after Telegram asks for) for up to about a
+minute; a 4xx is final. A long text is sent in pieces: if one fails, the ones before it have left (their
+`sent id` lines say so) and the rest has not.
+"""
+import argparse
+import json
+import mimetypes
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+LIMIT = 4096
+CLOUD = "https://api.telegram.org"
+
+
+def load_env(path):
+    out = {}
+    with open(path) as f:
+        for raw in f:
+            line = raw.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def chunks(text):
+    """Pieces of at most LIMIT characters, cut at the last newline (else space) before the limit."""
+    while len(text) > LIMIT:
+        cut = text.rfind("\n", 0, LIMIT)
+        if cut < LIMIT // 2:
+            cut = text.rfind(" ", 0, LIMIT)
+        if cut < LIMIT // 2:
+            cut = LIMIT
+        yield text[:cut]
+        text = text[cut:].lstrip("\n")
+    if text:
+        yield text
+
+
+def multipart(fields, file_field, path):
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    with open(path, "rb") as f:
+        data = f.read()
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
+                 f'filename="{os.path.basename(path)}"\r\nContent-Type: {ctype}\r\n\r\n'.encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def call(api, token, method, fields, file_field=None, path=None):
+    """One API call with retries. Returns the message_id, or raises SystemExit with the reason."""
+    url = f"{api}/bot{token}/{method}"
+    if file_field:
+        body, ctype = multipart(fields, file_field, path)
+    else:
+        body, ctype = urllib.parse.urlencode(fields).encode(), "application/x-www-form-urlencoded"
+    deadline, delay, last = time.time() + 60, 2, "?"
+    while True:
+        try:
+            req = urllib.request.Request(url, body, {"Content-Type": ctype})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)["result"]["message_id"]
+        except urllib.error.HTTPError as e:
+            try:
+                err = json.load(e)
+            except Exception:
+                err = {}
+            last = f"{e.code} {err.get('description', e.reason)}"
+            if e.code == 429:
+                delay = int(err.get("parameters", {}).get("retry_after", delay))
+            elif e.code < 500:
+                raise SystemExit(f"tg-send: FAILED: {last}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            last = repr(e)
+        if time.time() + delay > deadline:
+            raise SystemExit(f"tg-send: FAILED after retries: {last}")
+        time.sleep(delay)
+        delay = min(delay * 2, 16)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Send one Telegram message; prints `sent id=N` per message sent.")
+    ap.add_argument("--chat", default=os.environ.get("TG_CHAT_ID"))
+    ap.add_argument("--env")
+    ap.add_argument("--token-file")
+    ap.add_argument("--api")
+    ap.add_argument("--reply-to", type=int)
+    ap.add_argument("--html", action="store_true")
+    media = ap.add_mutually_exclusive_group()
+    media.add_argument("--voice")
+    media.add_argument("--photo")
+    media.add_argument("--document")
+    ap.add_argument("--caption")
+    a = ap.parse_args()
+    if not a.chat:
+        ap.error("no --chat and no $TG_CHAT_ID")
+
+    if a.token_file:
+        token, api = open(a.token_file).read().strip(), a.api or CLOUD
+    else:
+        env_path = a.env or os.path.join(os.environ.get("CLAUDE_TGBOT_CONSUMER_DIR", "."), ".env")
+        env = load_env(env_path)
+        token = env.get("TELEGRAM_BOT_TOKEN") or sys.exit(f"tg-send: no TELEGRAM_BOT_TOKEN in {env_path}")
+        api = a.api or env.get("TELEGRAM_BOT_API_URL") or CLOUD
+    api = api.rstrip("/")
+
+    base = {"chat_id": a.chat}
+    if a.reply_to:
+        base["reply_parameters"] = json.dumps({"message_id": a.reply_to, "allow_sending_without_reply": True})
+    if a.html:
+        base["parse_mode"] = "HTML"
+
+    for kind in ("voice", "photo", "document"):
+        path = getattr(a, kind)
+        if path:
+            fields = dict(base, **({"caption": a.caption} if a.caption else {}))
+            mid = call(api, token, "send" + kind.capitalize(), fields, kind, path)
+            print(f"sent id={mid}")
+            return
+
+    text = sys.stdin.read().rstrip("\n")
+    if not text.strip():
+        sys.exit("tg-send: empty text on stdin, nothing sent")
+    for i, piece in enumerate(chunks(text)):
+        fields = dict(base, text=piece)
+        if i:
+            fields.pop("reply_parameters", None)
+        print(f"sent id={call(api, token, 'sendMessage', fields)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
