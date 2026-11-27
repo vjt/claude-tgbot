@@ -636,6 +636,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             pass
         await _deny(update, "CALLBACK")
         return
+    if PERM_DATA.match(q.data or ""):
+        await _on_perm(update)
+        return
     try:
         await q.answer()
     except Exception:
