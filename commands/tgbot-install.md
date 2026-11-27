@@ -37,7 +37,7 @@ Exits non-zero if not inside a tmux session. If it fails, tell the user: "claude
 ### 0.2 Existing install detection
 
 ```bash
-ls -la .env bot.pid bot.send aup_watchdog.pid 2>&1 | grep -v 'No such'
+ls -la .env bot.pid aup_watchdog.pid 2>&1 | grep -v 'No such'
 ```
 
 If any of those exist → this consumer may already be installed. Ask the user via `AskUserQuestion` whether to `[a] abort, [b] update existing .env, [c] reinstall from scratch`. Respect their choice:
@@ -203,7 +203,7 @@ cp -n "$PLUGIN/skills/close/SKILL.md" .claude/skills/close/SKILL.md
 cp -n "$PLUGIN/rc-templates/settings.json.tmpl" .claude/settings.json
 ```
 
-The settings template wires the gate-permission hook (`PreToolUse: *`) and allow-lists only the bare tools needed to bootstrap `/start` without tripping the hook before the bot is attached to the Monitor. Any tool outside the allow-list hits the hook, which DMs the admin via the bridge FIFO so the operator can approve or decline from Telegram. Consumer-specific allow rules (Write globs, Bash command whitelists, WebFetch domains) belong in `.claude/settings.local.json` — keep `.claude/settings.json` generic so plugin updates stay clean.
+The settings template wires the gate-permission hook (`PreToolUse: *`) and allow-lists only the bare tools needed to bootstrap `/start` without tripping the hook before the bot is attached to the Monitor. Any tool outside the allow-list hits the hook, which DMs the admin through `bin/tg-send` so the operator can approve or decline from Telegram. Consumer-specific allow rules (Write globs, Bash command whitelists, WebFetch domains) belong in `.claude/settings.local.json` — keep `.claude/settings.json` generic so plugin updates stay clean.
 
 ### 9. Seed memory
 
@@ -244,6 +244,6 @@ Tell the user:
 >
 > Next: run `/start` in this Claude session. The skill attaches the Monitor so Telegram events arrive here as notifications, then greets your allowed chat.
 >
-> **Don't change this session's cwd** — everything (`.env`, `bot.send`, memory) is resolved relative to the current working directory. If you need to restart, `cd` back here before running `claude`.
+> **Don't change this session's cwd** — everything (`.env`, memory) is resolved relative to the current working directory. If you need to restart, `cd` back here before running `claude`.
 
 Stop. The user takes over from here.

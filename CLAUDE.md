@@ -10,7 +10,8 @@ Bridge repo is pure code. Everything consumer-scoped (config, runtime state, sys
 
 ```
 claude-tgbot/                        ← THIS repo — pure bridge code, committed
-├── bot.py                           ← PTB Application + async FIFO reader + stdout event stream
+├── bot.py                           ← PTB Application + stdout event stream (inbound only)
+├── bin/tg-send                      ← every outbound send: synchronous Bot API call + receipt
 ├── aup_watchdog.py                  ← clear-sidecar: tails jsonl, kicks tmux pane on AUP / idle / context
 ├── .env.example                     ← template for consumers to copy
 ├── hooks/
@@ -24,8 +25,7 @@ claude-tgbot/                        ← THIS repo — pure bridge code, committ
 
 <consumer>/                          ← e.g. ~/code/myproject — owns everything runtime
 ├── .env                             ← bot token + allowlists (gitignored)
-├── bot.send                         ← FIFO — agent writes verbs here (gitignored)
-├── bot.log                          ← raw inbound/outbound log (gitignored)
+├── bot.log                          ← raw inbound log (gitignored)
 ├── bot.stdout.log                   ← systemd-captured event stream that Monitor tails (gitignored)
 ├── aup_watchdog.log                 ← watchdog systemd-captured log (gitignored)
 ├── scrub_prompt.txt                 ← optional: pasted into the pane after each /clear
@@ -46,19 +46,11 @@ claude-tgbot/                        ← THIS repo — pure bridge code, committ
 
 Keep events **one line each**, with text fields JSON-encoded so newlines survive. The Monitor tool is line-oriented — a multiline emit breaks the split. If a new event type needs a payload, encode it as `key=json(value)` segments.
 
-## FIFO verbs
+## Sending
 
-Sync from the agent side. Verbs are the stable API surface. Adding a verb is cheap; renaming one will break every consumer — think twice before. The ones in place now:
+`bot.py` only receives. Every outbound send — agent, hook, watchdog — goes through `bin/tg-send`: synchronous Bot API calls, printing `sent id=N` (`edited id=N`) per message that left; no receipt = not sent, non-zero exit. Its flags are the stable API surface: adding one is cheap, renaming one breaks every consumer. Keep its docstring and the README `### Sending` section in sync. No QUIT: the bridge stops with `systemctl --user stop <unit>`.
 
-```
-SAY / SAYFILE / SAYHTML / SAYFILEHTML /
-REPLY / REPLYFILE / REPLYHTML / REPLYFILEHTML /
-TYPING / DOCUMENT / PHOTO / VOICE / EDIT / KEYBOARD / BAN / QUIT
-```
-
-Text bodies on `SAY` / `REPLY` / `EDIT` / `SAYHTML` / `REPLYHTML` (and `DOCUMENT` / `PHOTO` captions) accept two-char escapes — `\n` → newline, `\t` → tab, `\\` → backslash — so senders can emit short multi-line messages despite the FIFO being newline-delimited. Anything longer or containing shell-fragile characters should use the file verbs (`SAYFILE` / `REPLYFILE` / `SAYFILEHTML` / `REPLYFILEHTML`): sender writes the body to any UTF-8 file path, verb points at the path, bot reads raw (newlines preserved), auto-chunks at 4000 chars, and unlinks on success. This is the authoritative wire format — keep the bot-side list in `bot.py`, the maintainer doc here, and the public README (`### FIFO verbs`) in sync whenever you add or rename a verb.
-
-The `*HTML` variants send with `parse_mode=HTML` (Telegram subset: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href>`, `<blockquote>`, `<tg-spoiler>`; literal `<`, `>`, `&` must be entity-escaped). MarkdownV2 is intentionally not offered — its escaping rules for `.`, `!`, `-`, `(`, `)` etc. outside entities are too brittle to generate reliably. If Telegram rejects a body as unparseable, the bot emits `MARKUP_ERROR <chat_id> <path_or_dash> <json_detail>` (distinct from generic `ERROR`) and — for the file verbs — keeps the file on disk so the agent can rewrite and resubmit the same path. Non-parse `BadRequest`s still surface as `ERROR`.
+`--html` sends with `parse_mode=HTML` (Telegram subset: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href>`, `<blockquote>`, `<tg-spoiler>`; literal `<`, `>`, `&` must be entity-escaped). MarkdownV2 is intentionally not offered — its escaping rules for `.`, `!`, `-`, `(`, `)` etc. outside entities are too brittle to generate reliably. A body Telegram cannot parse is a plain `FAILED: 400 ...`; the sender rewrites and resends.
 
 ## Authorization
 
@@ -79,11 +71,11 @@ Every forwarded event carries a `role=admin|publisher|viewer` suffix so the agen
 
 ## Permission hook
 
-`hooks/gate-permission.py` is project-agnostic. Consumers symlink it into their own `.claude/hooks/`; it resolves the current project via `$CLAUDE_PROJECT_DIR` and reads that project's `settings.json` / `settings.local.json`. Denials write one `SAY <admin_user_id> [PERM] …` per admin to the **consumer's** FIFO (same resolution) so blocked tool calls appear as a DM in Telegram instead of a silent CLI prompt. Publishers are never notified.
+`hooks/gate-permission.py` is project-agnostic. Consumers symlink it into their own `.claude/hooks/`; it resolves the current project via `$CLAUDE_PROJECT_DIR` and reads that project's `settings.json` / `settings.local.json`. Denials DM one `[PERM] …` line to each admin through `bin/tg-send`, with the **consumer's** `.env` (same resolution), so blocked tool calls appear as a DM in Telegram instead of a silent CLI prompt. Publishers are never notified.
 
-**Decision logic.** Match found → `allow`. No match + Telegram DM dispatched (admins configured, FIFO writable) → `deny` with "wait for ack" reason. No match + no Telegram path (bridge-maintenance session, bot down, no admins) → `ask`, falling back to CC's native interactive prompt. This keeps the gated-via-Telegram model for consumer sessions without silently bricking bridge-maintenance sessions that have no operator to DM.
+**Decision logic.** Match found → `allow`. No match + Telegram DM dispatched (tg-send printed a receipt for at least one admin) → `deny` with "wait for ack" reason. No match + no Telegram path (bridge-maintenance session, no `.env`, no admins, send failed) → `ask`, falling back to CC's native interactive prompt. This keeps the gated-via-Telegram model for consumer sessions without silently bricking bridge-maintenance sessions that have no operator to DM.
 
-When touching the hook, remember it runs from both consumer sessions (via symlink) and bridge-maintenance sessions. Don't hardcode paths; use `$CLAUDE_PROJECT_DIR`. Don't assume a FIFO exists — the hook is best-effort (silent on missing FIFO / missing admin IDs).
+When touching the hook, remember it runs from both consumer sessions (via symlink) and bridge-maintenance sessions. Don't hardcode paths; use `$CLAUDE_PROJECT_DIR`. Don't assume a consumer `.env` exists — the hook is best-effort (silent on missing `.env` / missing admin IDs).
 
 ## AUP / idle / context watchdog
 
@@ -100,7 +92,7 @@ All triggers share one `DEBOUNCE_SEC` (30s) cooldown. Nothing here runs claude i
 - `CLAUDE_TGBOT_CONSUMER_DIR` — absolute consumer dir. Used to locate the jsonl project dir under `~/.claude/projects/<encoded-path>/`, to match the right tmux pane (when possible) by `pane_current_path`, and to find the optional `scrub_prompt.txt`.
 - `CLAUDE_TGBOT_TMUX_WINDOW` — tmux target for `list-panes`, e.g. `0:myproject`. Backwards-compat only; resolution is session-agnostic now.
 - `CLAUDE_TGBOT_PROJECT_DIR` (optional) — explicit path to the CC project jsonl dir. Overrides the default `~/.claude/projects/<CONSUMER_DIR-with-/-and-.-replaced-by-->` derivation. Use when CC changes its encoding or the consumer runs under a non-default HOME.
-- `CLAUDE_TGBOT_ESCALATE_CHAT` (optional) — Telegram chat id for resolve-fail DMs via the consumer FIFO.
+- `CLAUDE_TGBOT_ESCALATE_CHAT` (optional) — Telegram chat id for resolve-fail DMs via `bin/tg-send`.
 
 **Pane disambiguation.** A tmux window can host multiple `claude` panes. Two-stage match, fast path first:
 1. `pane_current_command == "claude"` AND `pane_current_path == CONSUMER_DIR`. This is the canonical case — Linux + macOS set both correctly.
@@ -151,11 +143,11 @@ Two tiers inside the allowlist. **Admins** receive permission-prompt DMs from th
 ### Single-line events with JSON-encoded text
 Monitor is line-oriented — one notification per line. Text fields (user messages, callback data) can contain newlines, so they're JSON-encoded at emit time and decoded by the agent. A multi-line emit would split one logical event across multiple notifications and break the parser. Convention: `EVENT_TYPE arg1 arg2 json_text trailing_key=value`.
 
-### Async-native FIFO reader
-`loop.add_reader(fd)` with `O_RDWR | O_NONBLOCK` keeps the FIFO hot — the kernel doesn't surface EOF when the last external writer closes, because this fd itself counts as a writer. No dedicated thread, no blocking read, no write-close edge cases. The alternative (thread + blocking read) is simpler to reason about but harder to shutdown cleanly and wastes a thread.
+### Outbound outside the bot
+`bot.py` only receives. `bin/tg-send` calls the Bot API itself and prints a receipt, so the sender knows whether a message left, and sending works while the bot is down. A send handed to the running bot gets no answer back: a message that never left looks like one that did. Don't route sends back through `bot.py`.
 
 ### Consumer-owned runtime
-Bridge repo ships only code (`bot.py`, hook, templates, docs). Everything runtime — `.env`, FIFO, logs, `inbox/`, the concrete systemd unit — lives in the consumer repo. `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` and resolves every path against it.
+Bridge repo ships only code (`bot.py`, hook, templates, docs). Everything runtime — `.env`, logs, `inbox/`, the concrete systemd unit — lives in the consumer repo. `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` and resolves every path against it.
 
 Rationale: each bot instance's identity and auth boundary is de facto consumer-scoped (different consumer → different BotFather registration → different token → different admin set). Co-locating config with the consumer code makes ownership unambiguous, and lets a single bridge checkout host N consumers via N systemd units without cloning.
 
@@ -177,6 +169,6 @@ Matches Telegram's Bot API default for non-local-API uploads. Photos and documen
 ## Traps to avoid
 
 - **Don't move the permission hook file without updating `settings.json` in the same tool call.** The hook script's path is baked into `.claude/settings.json`. If the file doesn't exist at that path when Claude Code looks, every subsequent tool call fails with "hook error" (not "deny") and you can't repair via Edit/Write/Bash because those also route through the broken hook. Escape requires manual shell intervention from the operator. Rename order: update `settings.json` first, then move the file; or move and drop a rescue symlink at the old path before the first tool call that follows.
-- **Don't write runtime state to the bridge repo.** If you catch yourself writing `REPO / ".env"` or `REPO / "bot.send"` in `bot.py`, you've reverted consumer-owned-runtime. All path resolution must go through `$CLAUDE_TGBOT_CONSUMER_DIR`.
+- **Don't write runtime state to the bridge repo.** If you catch yourself writing `REPO / ".env"` or `REPO / "bot.log"` in `bot.py`, you've reverted consumer-owned-runtime. All path resolution must go through `$CLAUDE_TGBOT_CONSUMER_DIR`.
 - **Don't add consumer-flavoured strings to the bridge.** Hardcoded command names, project paths, or persona text belong in the consumer's repo. If a PR adds a real consumer name anywhere outside the `.example` templates, push back.
 - **Don't ship a consumer with a tight bootstrap allow-list.** The agent can only read operator approvals after its `Monitor` is attached to `bot.stdout.log`, and attaching the Monitor is itself a tool call (same for the `Bash` / `Read` / `Write` calls the bootstrap skill issues before it). If any of those hit the permission hook on first run, the hook denies + DMs + waits for an ack — but the ack would arrive as a Telegram message that only the not-yet-attached Monitor could deliver. Deadlock. Document the consumer-side trap in the README ("Bootstrap trap"), and when helping a new consumer wire up their allow-list, insist on bare-name entries for `Monitor`, `Bash`, `Skill`, and the Task tools until the session is proven to bootstrap cleanly; tighten only once the operator has seen the tool traffic.

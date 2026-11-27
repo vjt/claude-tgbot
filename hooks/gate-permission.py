@@ -264,7 +264,7 @@ def _simple(seg):
         words.pop(0)
     while words and words[-1] in CLOSERS - {"then", "else", "do"}:
         words.pop()
-    full = " ".join(words)  # with its redirections, for rules that spell one out (printf * > bot.send)
+    full = " ".join(words)  # with its redirections, for rules that spell one out (printf * > out.txt)
     targets, cmd, k = [], [], 0
     while k < len(words):  # output redirections out, they are checked as writes; input ones are reads
         if words[k].startswith("<") and not words[k].startswith("<("):

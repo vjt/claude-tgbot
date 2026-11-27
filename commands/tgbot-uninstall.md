@@ -56,13 +56,13 @@ Leaves `.claude/settings.json` — the user may have customized it. Suggest they
 
 Use `AskUserQuestion`:
 
-- "Also wipe `.env`, `bot.send`, `bot.log`, `bot.stdout.log`, `bot.pid`, `aup_watchdog.pid`, `aup_watchdog.log`, and `inbox/`?"
+- "Also wipe `.env`, `bot.log`, `bot.stdout.log`, `bot.pid`, `aup_watchdog.pid`, `aup_watchdog.log`, and `inbox/`?"
 - Options: `yes, wipe` / `no, keep`
 
 If yes:
 
 ```bash
-rm -f .env bot.send bot.log bot.stdout.log bot.pid aup_watchdog.pid aup_watchdog.log scrub_prompt.txt
+rm -f .env bot.log bot.stdout.log bot.pid aup_watchdog.pid aup_watchdog.log scrub_prompt.txt
 rm -rf inbox/
 ```
 

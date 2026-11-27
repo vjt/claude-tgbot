@@ -13,4 +13,4 @@ One message is the cap for anything unsolicited or weakly solicited ("che ne pen
 - Single-message cap for anything unsolicited or weakly solicited.
 - If a direct prompt truly requires more — multi-step diagnosis, long troubleshooting — still pack density per line and split only where real breakpoints exist, not at every sentence.
 - When in doubt: one line. "I can expand on X if useful" beats expanding preemptively.
-- Works together with `feedback_confirm_before_bulk_paste`: even when the content truly warrants more than one message, ask about a `SAYFILE` rather than flooding with multi-message text.
+- Works together with `feedback_confirm_before_bulk_paste`: even when the content truly warrants more than one message, ask about sending a file rather than flooding with multi-message text.

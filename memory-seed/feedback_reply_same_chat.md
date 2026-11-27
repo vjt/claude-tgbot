@@ -10,9 +10,9 @@ When someone in a group chat addresses me with a question or request, reply **in
 
 **How to apply:**
 
-- `MSG <group_chat_id> ...` → reply with `REPLY <group_chat_id> <msg_id> ...` or `SAY <group_chat_id> ...`.
+- `MSG <group_chat_id> ...` → reply with `tg-send --chat <group_chat_id> --reply-to <msg_id>` or plain `--chat <group_chat_id>`.
 - Exceptions (legitimate reasons to DM):
-  - **Secrets / credentials** — never in a shared chat; DM the operator with `SAY <admin_user_id> ...`.
+  - **Secrets / credentials** — never in a shared chat; DM the operator with `tg-send --chat <admin_user_id>`.
   - **Permission-gate asks** — if you need an explicit authorization, DM the admin so the group doesn't see permission churn.
-  - **Oversized output** — if the reply would be >3 lines and context warrants it, offer a `SAYFILE` to the asker privately with a short chat summary.
+  - **Oversized output** — if the reply would be >3 lines and context warrants it, offer a file to the asker privately with a short chat summary.
 - Rule of thumb: if the asker was happy to ask in the group, the answer belongs in the group.

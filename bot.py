@@ -2,13 +2,12 @@
 """
 claude-tgbot — Telegram bridge for a Claude Code session.
 
-Mirrors claude-ircbot: auth-gated inbound events to stdout, FIFO inbox for
-outbound actions. No LLM-layer trust — if an event reaches stdout, the user
-and chat are already in the allowlist.
+Inbound only: auth-gated events to stdout. No LLM-layer trust — if an event
+reaches stdout, the user and chat are already in the allowlist. Everything
+outbound goes through bin/tg-send, which calls the Bot API directly.
 
 Events emitted to stdout (one line each, JSON-quoted text fields):
   READY
-  FIFO_READY <path>
   MSG <chat_id> <msg_id> <json_text> user=<username>
   DOCUMENT <chat_id> <msg_id> <path> user=<username>
   PHOTO <chat_id> <msg_id> <path> user=<username>
@@ -16,47 +15,10 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   COMMAND <chat_id> <msg_id> <cmd> args=<json_args> user=<username>
   CALLBACK <chat_id> <msg_id> <json_data> user=<username>
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
-  MARKUP_ERROR <chat_id> <path_or_dash> <json_detail>
   ERROR <stage> <detail>
-
-FIFO verbs (one per line written to bot.send):
-  SAY <chat_id> <text>
-  SAYFILE <chat_id> <path>
-  SAYHTML <chat_id> <html>
-  SAYFILEHTML <chat_id> <path>
-  REPLY <chat_id> <msg_id> <text>
-  REPLYFILE <chat_id> <msg_id> <path>
-  REPLYHTML <chat_id> <msg_id> <html>
-  REPLYFILEHTML <chat_id> <msg_id> <path>
-  TYPING <chat_id>
-  DOCUMENT <chat_id> <path> [caption]
-  PHOTO <chat_id> <path> [caption]
-  VOICE <chat_id> <reply_to_msg_id|0> <path.ogg> [caption]
-  EDIT <chat_id> <msg_id> <text>
-  KEYBOARD <chat_id> <reply_to_msg_id> <json_payload>
-  BAN <chat_id> <user_id>
-  QUIT
-
-Text bodies (SAY/REPLY/EDIT, plus DOCUMENT/PHOTO captions) accept two-char
-escapes — \\n → newline, \\t → tab, \\\\ → backslash — so senders can emit
-multi-line messages despite the FIFO being line-delimited.
-
-SAYFILE / REPLYFILE bypass escaping entirely: the sender writes a UTF-8
-text file to any path and points the verb at it. The bot reads the file
-raw (newlines preserved), sends the content as a Telegram text message
-(auto-chunked), and unlinks the file on successful send. Preferred for
-outbound prose, which doesn't survive brittle shell quoting.
-
-HTML variants (SAYHTML / SAYFILEHTML / REPLYHTML / REPLYFILEHTML) send
-with parse_mode=HTML. Telegram's HTML subset: <b>, <i>, <u>, <s>, <code>,
-<pre>, <a href>, <blockquote>, <tg-spoiler>. Callers must escape literal
-<, >, & as &lt; &gt; &amp;. If Telegram rejects the body as unparseable,
-the bot emits MARKUP_ERROR (not generic ERROR) and — for file verbs —
-keeps the file on disk so the sender can rewrite it and resubmit.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -66,13 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Update,
-)
-from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest
+from telegram import Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -83,7 +39,7 @@ from telegram.ext import (
     filters,
 )
 
-# Consumer owns state. Bridge is pure code — no .env, FIFO, logs, or inbox in
+# Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
 # CLAUDE_TGBOT_CONSUMER_DIR and WorkingDirectory so everything lives alongside
 # the driven project.
@@ -97,7 +53,6 @@ if not _consumer_dir:
 CONSUMER_DIR = Path(_consumer_dir).resolve()
 ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
-FIFO = CONSUMER_DIR / "bot.send"
 INBOX = CONSUMER_DIR / "inbox"
 
 # /start is the only command the bot interprets directly (identity bootstrap).
@@ -466,311 +421,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     log("<", f"CALLBACK chat={chat_id} msg={msg_id} {_tail(update)} data={q.data!r}")
 
 
-# ---- FIFO outbox --------------------------------------------------------
-
-
-def _split(s: str, n: int) -> list[str]:
-    parts = s.split(" ", n)
-    return parts
-
-
-def _unescape_body(text: str) -> str:
-    r"""Decode \n / \t / \\ in FIFO text bodies.
-
-    FIFO lines are newline-delimited, so a literal LF in a SAY/REPLY body
-    splits the command. Senders encode newlines as the two-char sequence \n
-    and this restores them. Tabs via \t, literal backslash via \\.
-    """
-    SENTINEL = "\x00ESC_BACKSLASH\x00"
-    return (text
-            .replace("\\\\", SENTINEL)
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace(SENTINEL, "\\"))
-
-
-def _chunk_text(text: str, limit: int = 4000) -> list[str]:
-    """Telegram caps at 4096; leave headroom. Prefer newline boundaries."""
-    if len(text) <= limit:
-        return [text]
-    out: list[str] = []
-    remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n", 0, limit)
-        if cut < int(limit * 0.5):
-            cut = remaining.rfind(" ", 0, limit)
-        if cut < int(limit * 0.5):
-            cut = limit
-        out.append(remaining[:cut])
-        remaining = remaining[cut:].lstrip()
-    if remaining:
-        out.append(remaining)
-    return out
-
-
-async def _send_chunked(
-    bot,
-    chat_id: int,
-    text: str,
-    reply_to: int | None = None,
-    parse_mode: str | None = None,
-) -> None:
-    """Send a (possibly long) text body as one or more Telegram messages.
-
-    Only the first chunk carries reply_to_message_id so the whole thread
-    anchors to the original message without each chunk quoting it.
-    """
-    first = True
-    for chunk in _chunk_text(text):
-        kw: dict = {"chat_id": chat_id, "text": chunk}
-        if parse_mode:
-            kw["parse_mode"] = parse_mode
-        if first and reply_to:
-            kw["reply_to_message_id"] = reply_to
-        first = False
-        await bot.send_message(**kw)
-
-
-def _is_markup_error(exc: BaseException) -> bool:
-    """Telegram returns BadRequest on invalid HTML markup. Match on message
-    text because BadRequest is also raised for unrelated issues (chat not
-    found, etc.) which should flow to the generic ERROR path instead."""
-    if not isinstance(exc, BadRequest):
-        return False
-    msg = str(exc).lower()
-    return "parse" in msg or "entities" in msg or "tag" in msg
-
-
-def _parse_keyboard_payload(payload: str) -> InlineKeyboardMarkup | None:
-    """Payload is JSON: [[{'text':..., 'callback_data':...}, ...], ...]."""
-    try:
-        data = json.loads(payload)
-        rows = []
-        for row in data:
-            buttons = []
-            for btn in row:
-                kwargs = {"text": btn["text"]}
-                for k in ("callback_data", "url", "switch_inline_query"):
-                    if k in btn:
-                        kwargs[k] = btn[k]
-                buttons.append(InlineKeyboardButton(**kwargs))
-            rows.append(buttons)
-        return InlineKeyboardMarkup(rows)
-    except Exception as e:
-        emit("ERROR", "keyboard-parse", repr(e))
-        return None
-
-
-async def process_cmd(app: Application, line: str) -> None:
-    line = line.rstrip("\r\n")
-    if not line:
-        return
-    if " " in line:
-        verb, rest = line.split(" ", 1)
-    else:
-        verb, rest = line, ""
-    verb = verb.upper()
-    log(">", f"{verb} {rest[:200]}")
-    bot = app.bot
-    try:
-        if verb == "SAY":
-            target, text = _split(rest, 1)
-            await _send_chunked(bot, int(target), _unescape_body(text))
-        elif verb == "SAYFILE":
-            target, path = _split(rest, 1)
-            with open(path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-            await _send_chunked(bot, int(target), text)
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        elif verb == "SAYHTML":
-            target, text = _split(rest, 1)
-            try:
-                await _send_chunked(
-                    bot, int(target), _unescape_body(text), parse_mode=ParseMode.HTML
-                )
-            except BadRequest as e:
-                if _is_markup_error(e):
-                    emit("MARKUP_ERROR", int(target), "-", _one_line(str(e)))
-                    return
-                raise
-        elif verb == "SAYFILEHTML":
-            target, path = _split(rest, 1)
-            with open(path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-            try:
-                await _send_chunked(bot, int(target), text, parse_mode=ParseMode.HTML)
-            except BadRequest as e:
-                if _is_markup_error(e):
-                    # Keep file on disk so sender can rewrite and resubmit.
-                    emit("MARKUP_ERROR", int(target), path, _one_line(str(e)))
-                    return
-                raise
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        elif verb == "REPLY":
-            target, msg_id, text = _split(rest, 2)
-            await _send_chunked(
-                bot, int(target), _unescape_body(text), reply_to=int(msg_id)
-            )
-        elif verb == "REPLYFILE":
-            target, msg_id, path = _split(rest, 2)
-            with open(path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-            await _send_chunked(bot, int(target), text, reply_to=int(msg_id))
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        elif verb == "REPLYHTML":
-            target, msg_id, text = _split(rest, 2)
-            try:
-                await _send_chunked(
-                    bot,
-                    int(target),
-                    _unescape_body(text),
-                    reply_to=int(msg_id),
-                    parse_mode=ParseMode.HTML,
-                )
-            except BadRequest as e:
-                if _is_markup_error(e):
-                    emit("MARKUP_ERROR", int(target), "-", _one_line(str(e)))
-                    return
-                raise
-        elif verb == "REPLYFILEHTML":
-            target, msg_id, path = _split(rest, 2)
-            with open(path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-            try:
-                await _send_chunked(
-                    bot,
-                    int(target),
-                    text,
-                    reply_to=int(msg_id),
-                    parse_mode=ParseMode.HTML,
-                )
-            except BadRequest as e:
-                if _is_markup_error(e):
-                    emit("MARKUP_ERROR", int(target), path, _one_line(str(e)))
-                    return
-                raise
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        elif verb == "TYPING":
-            target = rest.strip()
-            await bot.send_chat_action(chat_id=int(target), action=ChatAction.TYPING)
-        elif verb == "DOCUMENT":
-            parts = _split(rest, 2)
-            target, path = parts[0], parts[1]
-            caption = _unescape_body(parts[2]) if len(parts) > 2 else None
-            with open(path, "rb") as fh:
-                await bot.send_document(chat_id=int(target), document=fh, caption=caption)
-        elif verb == "PHOTO":
-            parts = _split(rest, 2)
-            target, path = parts[0], parts[1]
-            caption = _unescape_body(parts[2]) if len(parts) > 2 else None
-            with open(path, "rb") as fh:
-                await bot.send_photo(chat_id=int(target), photo=fh, caption=caption)
-        elif verb == "VOICE":
-            # Telegram renders a voice bubble only for OGG/Opus; the sender
-            # encodes. The file is unlinked on success, like the *FILE verbs.
-            parts = _split(rest, 3)
-            target, reply_to, path = parts[0], int(parts[1]), parts[2]
-            caption = _unescape_body(parts[3]) if len(parts) > 3 else None
-            kw: dict = {"chat_id": int(target), "caption": caption}
-            if reply_to:
-                kw["reply_to_message_id"] = reply_to
-            with open(path, "rb") as fh:
-                await bot.send_voice(voice=fh, **kw)
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        elif verb == "EDIT":
-            target, msg_id, text = _split(rest, 2)
-            await bot.edit_message_text(chat_id=int(target), message_id=int(msg_id), text=_unescape_body(text))
-        elif verb == "KEYBOARD":
-            target, msg_id_or_zero, payload = _split(rest, 2)
-            markup = _parse_keyboard_payload(payload)
-            if markup is None:
-                return
-            reply_to = int(msg_id_or_zero)
-            kw = {"chat_id": int(target), "text": "⬇", "reply_markup": markup}
-            if reply_to:
-                kw["reply_to_message_id"] = reply_to
-            await bot.send_message(**kw)
-        elif verb == "BAN":
-            target, user_id = _split(rest, 1)
-            await bot.ban_chat_member(chat_id=int(target), user_id=int(user_id))
-        elif verb == "QUIT":
-            emit("QUIT", rest or "bye")
-            log("*", f"QUIT {rest}")
-            os.kill(os.getpid(), signal.SIGTERM)
-        else:
-            emit("ERROR", "unknown-verb", verb)
-    except Exception as e:
-        emit("ERROR", f"{verb.lower()}-fail", repr(e))
-
-
-def _ensure_fifo() -> None:
-    if FIFO.exists() and not FIFO.is_fifo():
-        FIFO.unlink()
-    if not FIFO.exists():
-        os.mkfifo(str(FIFO), 0o600)
-
-
-def attach_fifo_reader(app: Application, loop: asyncio.AbstractEventLoop) -> None:
-    """Async-native FIFO reader via loop.add_reader(fd).
-
-    Opens FIFO O_RDWR|O_NONBLOCK so the kernel never surfaces EOF when the
-    last external writer closes — one persistent fd keeps the pipe hot, and
-    reads simply return EAGAIN while it's empty. Lines are drained from a
-    byte buffer and dispatched as tasks; no thread, no blocking.
-    """
-    _ensure_fifo()
-    fd = os.open(str(FIFO), os.O_RDWR | os.O_NONBLOCK)
-    buf = bytearray()
-
-    def _on_readable() -> None:
-        while True:
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                return
-            except OSError as e:
-                emit("ERROR", "fifo-read", repr(e))
-                return
-            if not chunk:
-                return
-            buf.extend(chunk)
-            while True:
-                nl = buf.find(b"\n")
-                if nl < 0:
-                    break
-                raw, _, _ = bytes(buf[:nl]), None, None
-                del buf[: nl + 1]
-                line = raw.decode("utf-8", errors="replace").rstrip("\r")
-                if not line:
-                    continue
-                loop.create_task(process_cmd(app, line))
-
-    loop.add_reader(fd, _on_readable)
-    emit("FIFO_READY", str(FIFO))
-    log("*", f"FIFO_READY {FIFO}")
-
-
 # ---- App bootstrap ------------------------------------------------------
 
 
 async def _post_init(app: Application) -> None:
-    loop = asyncio.get_running_loop()
-    attach_fifo_reader(app, loop)
     emit("READY")
     log("*", "READY")
 

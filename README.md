@@ -2,11 +2,11 @@
 
 Minimal, task-agnostic Python Telegram bridge that lets a [Claude Code](https://www.anthropic.com/claude-code) session talk to a human (or a small group) through a Telegram bot.
 
-Same pattern as [claude-ircbot](https://github.com/vjt/claude-ircbot), adapted to Telegram: the bot process pipes inbound events to stdout (one line each) so the agent's `Monitor` tool can consume them, and the agent writes back through a FIFO inbox with verbs like `SAY`, `REPLY`, `DOCUMENT`.
+Same pattern as [claude-ircbot](https://github.com/vjt/claude-ircbot), adapted to Telegram: the bot process pipes inbound events to stdout (one line each) so the agent's `Monitor` tool can consume them, and the agent sends back with `bin/tg-send`, which calls the Bot API directly.
 
 The bridge is deliberately generic — it knows nothing about what the agent on the other end is doing (publishing a blog, triaging PRs, answering ops questions, whatever). Slash commands beyond `/start` are forwarded verbatim as `COMMAND` events, so adding a new verb to your workflow never requires a bot change.
 
-**Bridge = pure code, consumer owns everything else.** The `.env` (token, allowlists), the FIFO, the logs, the attachment inbox, and the systemd unit all live in the consumer repo (the project the bridge is driving). `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` from its environment and resolves every runtime path against it. A second project → a second `.env` + a second systemd unit + a second bot token, all in that second consumer's repo — no duplicate bridge checkout needed.
+**Bridge = pure code, consumer owns everything else.** The `.env` (token, allowlists), the logs, the attachment inbox, and the systemd unit all live in the consumer repo (the project the bridge is driving). `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` from its environment and resolves every runtime path against it. A second project → a second `.env` + a second systemd unit + a second bot token, all in that second consumer's repo — no duplicate bridge checkout needed.
 
 Not a one-click deploy. This is infrastructure — run it yourself on a host you control.
 
@@ -14,8 +14,7 @@ Not a one-click deploy. This is infrastructure — run it yourself on a host you
 
 - **Telegram bot client** (`python-telegram-bot` v21+). Long-polls the Bot API, handles text messages, documents, photos, inline-keyboard callbacks, and slash commands. The bot only interprets `/start` (identity bootstrap); every other `/command` is forwarded to the agent as a `COMMAND` event, so the vocabulary is owned by whatever consumer you're driving.
 - **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation. `Monitor` caps a watch at 30 minutes; [watchd](https://github.com/vjt/claude-watchd) runs the same tail for the session's whole life (see [Watching without re-arming](#watching-without-re-arming)).
-- **Named-pipe inbox** (`bot.send`). The agent writes commands like `SAY -1003456789 hello` or `REPLY <chat> <msg_id> ok` into the pipe; the bot translates them into Telegram API calls.
-- **Async-native FIFO reader** — the pipe is registered on the asyncio event loop via `loop.add_reader()`, opened `O_RDWR | O_NONBLOCK` so the kernel never surfaces EOF when an external writer closes. No thread, no blocking.
+- **Outbound through `bin/tg-send`** — the bot only receives. Every send is a synchronous Bot API call that prints a receipt (see [Sending](#sending-bintg-send)).
 - **Optional AUP / idle / context watchdog** (`aup_watchdog.py`) — sidecar process that tails the active Claude Code session's jsonl and injects `/clear` into the driven tmux pane on Anthropic-policy refusals, once its context passes a size, or when the session has been idle. Keeps long-running sessions from wedging without operator intervention.
 
 About 350 lines of Python for the bot, plus ~300 more for the optional watchdog. Single external dependency: `python-telegram-bot`.
@@ -65,18 +64,6 @@ cp ~/code/claude-tgbot/.env.example .env
 $EDITOR .env
 ```
 
-### Sending from scripts: `bin/tg-send`
-
-The one way to send for every consumer and script. It calls the Bot API directly (the bridge need not be running), needs only system `python3`, retries network errors, 5xx and 429, and prints `sent id=<n>` for each message that left (no line = it did not leave, non-zero exit). Bot and server come from the consumer `.env` (`--env`, or `$CLAUDE_TGBOT_CONSUMER_DIR/.env`); a bot outside a consumer: `--token-file` and `--api`.
-
-```
-bin/tg-send --env /path/to/consumer/.env --chat <id> < text.txt
-bin/tg-send --chat <id> --reply-to <msg_id> < text.txt
-bin/tg-send --chat <id> --voice reply.ogg --caption "..."     # also --photo, --document; --html for parse_mode HTML
-```
-
-The FIFO verbs below stay for what only the live bridge can do (keyboards, edits, the permission-prompt DMs).
-
 ### .env (in the consumer repo)
 
 ```
@@ -98,12 +85,10 @@ TELEGRAM_KEEP_PENDING=1
 CLAUDE_TGBOT_CONSUMER_DIR=~/code/<consumer> ~/code/.venv-tgbot/bin/python -u ~/code/claude-tgbot/bot.py
 ```
 
-Send commands via the FIFO (inside the consumer dir):
+Send a test message:
 
 ```bash
-printf 'SAY -1003456789 hello everyone\n' > ~/code/<consumer>/bot.send
-printf 'REPLY -1003456789 42 got it\n' > ~/code/<consumer>/bot.send
-printf 'TYPING -1003456789\n' > ~/code/<consumer>/bot.send
+echo 'hello everyone' | ~/code/claude-tgbot/bin/tg-send --env ~/code/<consumer>/.env --chat -1003456789
 ```
 
 ## Trust model
@@ -131,7 +116,6 @@ Telegram's identity is stronger than IRC's (numeric ids, not nicks), so there is
 
 ```
 READY
-FIFO_READY <path>
 MSG       <chat_id> <msg_id> <json_text>        user=<username> role=<admin|publisher|viewer>
 DOCUMENT  <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<admin|publisher|viewer>
 PHOTO     <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<admin|publisher|viewer>
@@ -139,7 +123,6 @@ VOICE     <chat_id> <msg_id> <local_path> duration=<s> [caption=<json>] user=<us
 COMMAND   <chat_id> <msg_id> <cmd> args=<json>  user=<username> role=<admin|publisher|viewer>
 CALLBACK  <chat_id> <msg_id> <json_data>        user=<username> role=<admin|publisher|viewer>
 IDENTIFY  chat_id=<n> user_id=<n> username=<s>  role=<admin|publisher|viewer>   (allowed /start only)
-MARKUP_ERROR <chat_id>  <path_or_dash> <json_detail>
 ERROR        <stage>    <detail>
 ```
 
@@ -147,45 +130,24 @@ A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>`
 
 Text fields are JSON-encoded so newlines and quotes survive single-line emission. `caption=` appears on media events only when the sender wrote text under the attachment; it is the only place that text arrives.
 
-### FIFO verbs
+### Sending: `bin/tg-send`
+
+The bot only receives; every send goes through `bin/tg-send`. It calls the Bot API directly (the bridge need not be running), needs only system `python3`, retries network errors, 5xx and 429 for about a minute, and prints `sent id=<n>` for each message that left (`edited id=<n>` for an edit). No receipt = not sent, and the exit status is non-zero. Bot and server come from the consumer `.env` (`--env`, or `$CLAUDE_TGBOT_CONSUMER_DIR/.env`); a bot outside a consumer: `--token-file` and `--api`. `--chat` defaults to `$TG_CHAT_ID`.
 
 ```
-SAY            <chat_id> <text>
-SAYFILE        <chat_id> <path>
-SAYHTML        <chat_id> <html>
-SAYFILEHTML    <chat_id> <path>
-REPLY          <chat_id> <msg_id> <text>
-REPLYFILE      <chat_id> <msg_id> <path>
-REPLYHTML      <chat_id> <msg_id> <html>
-REPLYFILEHTML  <chat_id> <msg_id> <path>
-TYPING         <chat_id>
-DOCUMENT       <chat_id> <path> [caption]
-PHOTO          <chat_id> <path> [caption]
-VOICE          <chat_id> <reply_to_msg_id|0> <path.ogg> [caption]   # OGG/Opus; unlinked on success
-EDIT           <chat_id> <msg_id> <text>
-KEYBOARD       <chat_id> <reply_to_msg_id|0> <json_payload>
-BAN            <chat_id> <user_id>
-QUIT
+bin/tg-send --env <consumer>/.env --chat <id> < text.txt    # text on stdin, split at 4096 chars
+bin/tg-send --chat <id> --reply-to <msg_id> < text.txt
+bin/tg-send --chat <id> --html < text.html                  # parse_mode HTML
+bin/tg-send --chat <id> --voice reply.ogg --caption "..."    # also --photo, --document
+bin/tg-send --chat <id> --keyboard '[[{"text": "EN", "callback_data": "lang:en"}]]' < text.txt
+bin/tg-send --chat <id> --edit <msg_id> < text.txt
+bin/tg-send --chat <id> --typing
+bin/tg-send --chat <id> --ban <user_id>
 ```
 
-Long `SAY` / `REPLY` / `SAYFILE` / `REPLYFILE` bodies (and their HTML twins) are chunked at 4000 chars on newline/space boundaries (Telegram's hard limit is 4096).
+Text comes on stdin, so newlines and shell metacharacters need no escaping. Files sent with `--voice` / `--photo` / `--document` are not deleted. Keyboard presses come back as `CALLBACK` events carrying the `callback_data` string. Stopping the bridge is the service manager's job (`systemctl --user stop <unit>`).
 
-**Text-body handling.** The FIFO is newline-delimited, so a literal LF in a raw `SAY` / `REPLY` / `EDIT` body would split one logical command into two. Two escape hatches:
-
-- **Two-char escapes on in-line bodies.** `\n` → newline, `\t` → tab, `\\` → backslash. Works for `SAY`, `REPLY`, `EDIT`, `SAYHTML`, `REPLYHTML`, and `DOCUMENT` / `PHOTO` captions. Adequate for short multi-line acks.
-- **`SAYFILE` / `REPLYFILE` (and `*FILEHTML`) for anything non-trivial.** Write the message body to a UTF-8 text file at any path, then point the verb at that path. The bot reads the file raw (newlines preserved), sends the content as a Telegram text message (auto-chunked at 4000 chars), and `unlink()`s the file on successful send. Preferred for longer bodies or anything containing shell metacharacters — sidesteps the quoting brittleness of inline `printf 'SAY …\n'`.
-
-**Formatted output (HTML).** The `*HTML` variants send with `parse_mode=HTML`. Telegram's HTML subset is small: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href="…">`, `<blockquote>`, `<tg-spoiler>`. Literal `<`, `>`, `&` must be escaped as `&lt;`, `&gt;`, `&amp;`. MarkdownV2 is deliberately not offered — its escaping rules (every `.`, `!`, `-`, `(`, `)`, `=` outside entities) are too brittle to generate reliably.
-
-If Telegram rejects the body as unparseable, the bot emits a dedicated `MARKUP_ERROR <chat_id> <path_or_dash> <json_detail>` event (not a generic `ERROR`). For `*FILEHTML` verbs the file is **not** unlinked, so the sender can rewrite it in place and resubmit the same verb. For inline HTML verbs the path field is `-` and the sender retries with a corrected body. Chunking is naive: if a `<b>…</b>` straddles the 4000-char boundary the first chunk fails to parse. Keep HTML bodies short, or structure them so each paragraph stands alone.
-
-`KEYBOARD` payload is a JSON array of rows of buttons:
-
-```json
-[[{"text": "EN", "callback_data": "lang:en"}, {"text": "IT", "callback_data": "lang:it"}]]
-```
-
-Callbacks come back as `CALLBACK` events with the `callback_data` string.
+**HTML.** Telegram's HTML subset is small: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href="…">`, `<blockquote>`, `<tg-spoiler>`. Literal `<`, `>`, `&` must be escaped as `&lt;`, `&gt;`, `&amp;`. MarkdownV2 is deliberately not offered — its escaping rules (every `.`, `!`, `-`, `(`, `)`, `=` outside entities) are too brittle to generate reliably. A body Telegram cannot parse fails with a plain `FAILED: 400 ...`: rewrite it and send again. Splitting is naive: a `<b>…</b>` straddling the 4096-char cut breaks the piece it lands in, so keep HTML bodies short.
 
 ### File uploads
 
@@ -208,7 +170,7 @@ docker run --rm --user 1000:1000 -e TELEGRAM_API_ID -e TELEGRAM_API_HASH \
 ```json
 {
   "watches": [
-    { "name": "tg", "command": "tail -F -n 0 bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|MARKUP_ERROR|ERROR) '" }
+    { "name": "tg", "command": "tail -F -n 0 bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|ERROR) '" }
   ]
 }
 ```
@@ -217,7 +179,7 @@ A watch added or removed there starts or stops within seconds. A bring-up skill 
 
 ### Permission gate (Claude Code hook)
 
-`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, the hook denies fast and DMs every admin (`TELEGRAM_ADMIN_USER_IDS`) via the consumer's FIFO with `SAY <admin_user_id> [PERM] <tool> …` so the blocked call appears on Telegram instead of a silent CLI prompt. Publishers are not notified.
+`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, the hook denies fast and DMs every admin (`TELEGRAM_ADMIN_USER_IDS`) a `[PERM] <tool> …` line through `bin/tg-send` with the consumer's `.env`, so the blocked call appears on Telegram instead of a silent CLI prompt. Publishers are not notified.
 
 Rule grammar, a superset of Claude Code's own:
 
@@ -236,7 +198,7 @@ Tool(key:value)                 # generic key:value equality on tool_input
 - `Bash(ls *)` also covers bare `ls`; `Bash(git status)` next to `Bash(git status *)` is redundant.
 - Loop and `if` keywords, pure assignments, `export`/`local`, and inert builtins (`true`, `read`, `[`, `test`, `exit`, `wait`…) need no rule: `for f in *; do file $f; done` needs only `file`.
 - `TZ=`, `LANG=`, `LC_*=`, `TERM=`, `COLUMNS=`, `NO_COLOR=` in front of a command are dropped before matching (`TZ=Europe/Rome date` is `date`). Any other `VAR=value` stays part of the text the rule must match.
-- An output redirection is a write: `> path` needs a `Write(...)` or `Edit(...)` rule for the path (resolved against the session cwd), except `/dev/null` and the std streams. A rule that spells the redirection out (`Bash(printf * > /path/bot.send)`) also covers it.
+- An output redirection is a write: `> path` needs a `Write(...)` or `Edit(...)` rule for the path (resolved against the session cwd), except `/dev/null` and the std streams. A rule that spells the redirection out (`Bash(printf * > /path/out.txt)`) also covers it.
 - An exact rule (no wildcard) equal to the whole command string passes as is: the operator approved that exact string.
 - A command the lexer cannot follow (unbalanced quotes or parens) matches nothing, and the operator is asked.
 
@@ -244,7 +206,7 @@ The `[PERM]` DM suggests the narrowest rule for each missing piece: program and 
 
 Globs on paths are still fnmatch: `*` crosses spaces and slashes, so `Bash(cp /a/** /b/**)` also passes `cp /a/x /b/y /elsewhere/`. A rule narrows what the agent does by accident; it is not a sandbox.
 
-**Bootstrap trap — the chicken-and-egg:** the agent receives operator approvals as regular Telegram messages, which only land once the session's `Monitor` is already tailing `bot.stdout.log`. But attaching the Monitor is itself a tool call, and so are the commands the bootstrap skill runs before it (reading `.env`, checking `bot.pid`, writing to `bot.send`). If those aren't in the allow-list, the hook denies them on first run, DMs the admin, then blocks waiting for an ack that can't arrive — because the thing that would deliver the ack is the tool call you just blocked.
+**Bootstrap trap — the chicken-and-egg:** the agent receives operator approvals as regular Telegram messages, which only land once the session's `Monitor` is already tailing `bot.stdout.log`. But attaching the Monitor is itself a tool call, and so are the commands the bootstrap skill runs before it (reading `.env`, checking `bot.pid`). If those aren't in the allow-list, the hook denies them on first run, DMs the admin, then blocks waiting for an ack that can't arrive — because the thing that would deliver the ack is the tool call you just blocked.
 
 Rule of thumb: every tool the consumer's bootstrap skill uses must resolve to an allow entry without operator intervention. The safe baseline is bare names for `Monitor`, `Bash`, `Skill`, `ToolSearch` (Claude Code lazy-loads deferred tool schemas through it — hitting the hook before the actual tool runs), and any Task tools the skill touches, plus `Read` and scoped `Write`/`Edit` globs for the consumer dir. Tighten after the session is up — e.g. narrow `Bash` to a command-glob set once the operator has seen the typical traffic. Keep `WebFetch` / `WebSearch` off the bare-name list so network reach stays gated.
 
@@ -296,7 +258,7 @@ All triggers share one `DEBOUNCE_SEC` (30s) cooldown so back-to-back clears cann
 - `CLAUDE_TGBOT_CONSUMER_DIR` — absolute consumer dir.
 - `CLAUDE_TGBOT_TMUX_WINDOW` — tmux target for `list-panes`, e.g. `0:myproject`. Kept for backwards compat; current resolution is session-agnostic via `list-panes -a`.
 - `CLAUDE_TGBOT_PROJECT_DIR` (optional) — explicit path to the CC project jsonl dir; bypasses the encoding derivation above.
-- `CLAUDE_TGBOT_ESCALATE_CHAT` (optional) — Telegram chat id to DM via the consumer FIFO when the watchdog can't resolve a claude pane for `RESOLVE_ALERT_SEC` (default 5 min). Unset = silent, journal-only.
+- `CLAUDE_TGBOT_ESCALATE_CHAT` (optional) — Telegram chat id to DM through `bin/tg-send` when the watchdog can't resolve a claude pane for `RESOLVE_ALERT_SEC` (default 5 min). Unset = silent, journal-only.
 
 **Deploy.** The plugin installer wires the watchdog alongside the bot (phase B of `/tgbot-install`). Manual route: render `rc-templates/systemd/aup-watchdog.service.tmpl` with the same `@PLACEHOLDER@` substitutions as the bot unit above, then:
 

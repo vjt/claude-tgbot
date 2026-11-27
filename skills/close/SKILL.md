@@ -13,7 +13,8 @@ Someone asked you to shut down, or you're about to `/clear` voluntarily. Tie off
 
    ```bash
    CHAT_ID=$(grep -m1 '^TELEGRAM_ALLOWED_CHAT_IDS=' .env | cut -d= -f2 | tr -d '\r' | cut -d, -f1)
-   printf 'SAY %s a dopo.\n' "$CHAT_ID" > bot.send
+   TG_SEND="$(dirname "$(readlink -f .claude/hooks/gate-permission.py)")/../bin/tg-send"
+   echo 'a dopo.' | "$TG_SEND" --env .env --chat "$CHAT_ID"
    ```
 
 2. **Stop the Monitor** — use `TaskStop` with the monitor's id. If you didn't note it at `/start`, find it via `TaskList` (description `tgbot events`).

@@ -7,7 +7,7 @@ description: Bootstrap the bot-driven Claude Code session. Confirms bot + watchd
 
 You have just been launched (fresh session) or rehydrated (post `/clear`). Wire the Telegram bridge to your event stream and tell the allowed chat you're online.
 
-All paths in this skill are relative to the consumer directory — the cwd where you started `claude`. If the shell's cwd has drifted, `cd` back to the consumer dir before proceeding (the `.env` and `bot.send` live there).
+All paths in this skill are relative to the consumer directory — the cwd where you started `claude`. If the shell's cwd has drifted, `cd` back to the consumer dir before proceeding (the `.env` lives there).
 
 ## Steps
 
@@ -29,62 +29,58 @@ Monitor(
   description="tgbot events",
   persistent=true,
   timeout_ms=3600000,
-  command="tail -n0 -F bot.stdout.log 2>&1 | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|COMMAND|CALLBACK|IDENTIFY|MARKUP_ERROR|ERROR|FIFO_READY|READY)'"
+  command="tail -n0 -F bot.stdout.log 2>&1 | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|ERROR|READY)'"
 )
 ```
 
 `tail -n0 -F` skips historical lines (so rehydration doesn't re-process old events) and follows log rotation.
 
-### 3. Resolve the allowed chat id
+### 3. Resolve the allowed chat id and `tg-send`
 
 ```bash
 CHAT_ID=$(grep -m1 '^TELEGRAM_ALLOWED_CHAT_IDS=' .env | cut -d= -f2 | tr -d '\r' | cut -d, -f1)
-echo "chat_id=$CHAT_ID"
+TG_SEND="$(dirname "$(readlink -f .claude/hooks/gate-permission.py)")/../bin/tg-send"
+echo "chat_id=$CHAT_ID tg_send=$TG_SEND"
 ```
 
-This is the first id in the list — the primary chat (usually the group, sometimes an operator DM).
+The chat is the first id in the list — the primary chat (usually the group, sometimes an operator DM). `tg-send` is found through the hook symlink, which points into the bridge checkout.
 
 ### 4. Ack in Telegram
 
 Send a short online marker. Keep the tone whatever the consumer's CLAUDE.md dictates for this session; a default in English:
 
 ```bash
-printf 'SAY %s bridge online.\n' "$CHAT_ID" > bot.send
+echo 'bridge online.' | "$TG_SEND" --env .env --chat "$CHAT_ID"
 ```
 
-Use `SAY` (plain text). Reserve `SAYHTML` for formatted messages.
+Plain text. Reserve `--html` for formatted messages.
 
 ### 5. Idle — you're done
 
 Next action comes from the Monitor. Event reference:
 
-- `MSG <chat_id> <msg_id> <json_text> user=<u> role=<r>` — a text message. Reply via `REPLY <chat_id> <msg_id> <body>` (single line) or `REPLYFILE` (long bodies written to a tmp file).
+- `MSG <chat_id> <msg_id> <json_text> user=<u> role=<r>` — a text message. Reply with `"$TG_SEND" --env .env --chat <chat_id> --reply-to <msg_id>`, body on stdin.
 - `DOCUMENT` / `PHOTO` — an attachment. The file is already downloaded under `inbox/`; the event carries the path.
 - `COMMAND <chat_id> <msg_id> <cmd> args=<json>` — a slash command from the user. Vocabulary is consumer-defined; handle per your CLAUDE.md.
-- `IDENTIFY` — someone DMed `/start` to the bot. Forward the user_id/chat_id to admin via `SAY` so they can decide whether to authorize.
-- `MARKUP_ERROR` — previous `*HTML` send failed to parse. Rewrite body, retry.
+- `IDENTIFY` — someone DMed `/start` to the bot. DM the user_id/chat_id to an admin (`--chat <admin_user_id>`) so they can decide whether to authorize.
 
-## FIFO verbs quick reference
+## Sending quick reference
 
-Write one line to `bot.send`:
+Body on stdin, `--env .env` from the consumer dir. Shell variables don't survive between Bash calls: put back the `tg_send=` path step 3 printed.
 
 ```
-SAY <chat_id> <text>
-SAYFILE <chat_id> <path>
-SAYHTML <chat_id> <html>
-REPLY <chat_id> <msg_id> <text>
-REPLYFILE <chat_id> <msg_id> <path>
-REPLYHTML <chat_id> <msg_id> <html>
-TYPING <chat_id>
-DOCUMENT <chat_id> <path> [caption]
-PHOTO <chat_id> <path> [caption]
-EDIT <chat_id> <msg_id> <text>
+"$TG_SEND" --env .env --chat <chat_id> < body.txt
+"$TG_SEND" --env .env --chat <chat_id> --reply-to <msg_id> < body.txt
+"$TG_SEND" --env .env --chat <chat_id> --html < body.html
+"$TG_SEND" --env .env --chat <chat_id> --document <path> [--caption "..."]   # also --photo, --voice
+"$TG_SEND" --env .env --chat <chat_id> --edit <msg_id> < body.txt
+"$TG_SEND" --env .env --chat <chat_id> --typing
 ```
 
-**Critical:** never use a colon after the chat_id (`SAY 123 :msg` is wrong — the bot adds the IRC-style colon itself). Never `cat` the FIFO (it drains the reader end and kills the bot's async read loop).
+**Critical:** no `sent id=N` line = not sent (non-zero exit) — say so, never assume it arrived. An HTML body Telegram can't parse comes back as `FAILED: 400 ...`: rewrite it and resend.
 
 ## Guardrails
 
-- Every `SAY`/`REPLY` goes to chat ids in `.env`. Don't invent ids.
-- Long outputs → write to `/tmp/<unique>.txt` and use `SAYFILE`/`REPLYFILE`, not inline text.
+- Every `--chat` is a chat id from `.env`. Don't invent ids.
+- Long or multi-line bodies → write a file and redirect it in (`< body.txt`), or use a quoted heredoc (`<<'EOF'`); no escaping needed.
 - Destructive ops require explicit user confirmation, even if the user is authorized — the permission hook can't see semantic intent.
