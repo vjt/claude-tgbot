@@ -269,6 +269,29 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     log("<", f"MSG chat={chat_id} msg={msg_id} {_tail(update)} text={text[:200]!r}")
 
 
+_BASE_FIELDS = {"message_id", "date", "chat", "from", "sender_chat", "reply_to_message", "message_thread_id",
+                 "is_topic_message", "entities", "caption_entities", "has_protected_content", "edit_date",
+                 "forward_origin", "link_preview_options", "via_bot", "author_signature", "is_from_offline"}
+
+
+async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Anything the handlers above do not take (sticker, video, location, …). Without this the bridge
+    dropped it in silence: vjt's msg 17890, 2026-11-27. It reaches the agent as a MSG whose text names
+    what arrived, so no consumer has to learn a new event."""
+    ok, reason = _authorize(update)
+    if not ok:
+        await _deny(update, "MSG")
+        return
+    m = update.effective_message
+    if not m:
+        return
+    att = m.effective_attachment
+    kind = type(att).__name__ if att else ",".join(sorted({k for k, v in m.to_dict().items() if v} - _BASE_FIELDS)) or "empty"
+    text = f"[{kind}]" + (f" {m.caption}" if m.caption else "")
+    emit("MSG", update.effective_chat.id, m.message_id, _one_line(text), _tail(update))
+    log("<", f"MSG chat={update.effective_chat.id} msg={m.message_id} {_tail(update)} other={text[:200]!r}")
+
+
 async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
     INBOX.mkdir(exist_ok=True)
     ts = int(time.time())
@@ -459,6 +482,7 @@ def main() -> int:
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(filters.ALL, on_other))  # last: only what nothing above took
     app.add_handler(CallbackQueryHandler(on_callback))
 
     try:
