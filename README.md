@@ -1,5 +1,7 @@
 # claude-tgbot
 
+![A small copper robot at a night workshop desk, sending glowing paper planes out of the window](assets/cover.jpg)
+
 Minimal, task-agnostic Python Telegram bridge that lets a [Claude Code](https://www.anthropic.com/claude-code) session talk to a human (or a small group) through a Telegram bot.
 
 Same pattern as [claude-ircbot](https://github.com/vjt/claude-ircbot), adapted to Telegram: the bot process pipes inbound events to stdout (one line each) so the agent's `Monitor` tool can consume them, and the agent sends back with `bin/tg-send`, which calls the Bot API directly.
