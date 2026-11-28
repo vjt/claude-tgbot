@@ -72,7 +72,6 @@ TELEGRAM_BOT_USERNAME=<bot_username_without_@>
 TELEGRAM_ADMIN_USER_IDS=<id_of_operator>
 TELEGRAM_PUBLISHER_USER_IDS=<id_of_publisher>
 TELEGRAM_VIEWER_USER_IDS=<id_of_viewer>
-TELEGRAM_ALLOWED_CHAT_IDS=<chat_id>
 # Optional: local Bot API server, see "File uploads"
 TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 # optional: deliver what arrived while the bridge was down (default: dropped at start)
@@ -109,7 +108,9 @@ Hard boundary at the bot layer, not the LLM layer. Three roles, one chat scope:
 - **viewers** (`TELEGRAM_VIEWER_USER_IDS`) — reach the agent but carry **no authority**. Their events are forwarded tagged `role=viewer` and the agent does not act on their instructions. Use for people who should be present in the chat and visible to the agent without being able to task it. No permission prompts.
 - **everyone else** — events from non-listed users or chats are dropped: one `DENIED` line in `bot.log`, nothing on stdout, no reply. They **never reach** the agent, not even as a notice, so a group the bot sits in costs the agent nothing.
 
-Additionally, `update.effective_chat.id` must be in `TELEGRAM_ALLOWED_CHAT_IDS`. An admin messaging from an unknown chat is still denied.
+Additionally, the chat must be an allowed user's DM or a group in `chats.json` (consumer dir). An admin messaging from an unknown group is still denied.
+
+Groups are managed from Telegram, never in `.env`: an admin adds the bot to the group and types `/allow@thisbot` there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats`, admin in private, lists the groups with a ❌ button to drop each one. The bridge answers both itself, the agent never sees them. A `TELEGRAM_ALLOWED_CHAT_IDS` left in `.env` is ignored, with an `ERROR config` event.
 
 Every forwarded event carries a `role=admin|publisher|viewer` tag so the agent can differentiate (e.g. act on an admin's `/status` without asking, ask confirmation for a publisher's destructive command, decline a viewer's outright). Precedence is admin > publisher > viewer, so an id listed in two lists resolves to the strongest.
 

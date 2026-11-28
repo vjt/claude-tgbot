@@ -61,7 +61,7 @@ Four lists in the **consumer's** `.env`:
 - `TELEGRAM_ADMIN_USER_IDS` — full access + receive permission-prompt DMs.
 - `TELEGRAM_PUBLISHER_USER_IDS` — full access, no permission DMs.
 - `TELEGRAM_VIEWER_USER_IDS` — reach the agent, carry **no authority**. Events are forwarded tagged `role=viewer`; the agent does not execute their requests. Never receive permission DMs.
-- `TELEGRAM_ALLOWED_CHAT_IDS` — chats the bot listens in.
+- groups the bot listens in: `chats.json` in the consumer dir, not `.env` — written only by an admin's `/allow@bot` in the group and the buttons of `/chats` in private, read at start. A leftover `TELEGRAM_ALLOWED_CHAT_IDS` in `.env` is ignored with an `ERROR config` event: one place to look, never two.
 
 Allowed users = union of admins, publishers and viewers. Chat must match too. Non-listed users and chats are dropped (a `DENIED` line in `bot.log` only, no stdout, no reply) and **never** surface as `MSG` / `DOCUMENT` / `PHOTO` / `COMMAND` / `CALLBACK`. This is the only trust boundary — do not move it into the agent.
 
@@ -136,7 +136,7 @@ Restart after `bot.py` changes: `systemctl --user restart claude-tgbot-bot.servi
 Why the bridge is shaped the way it is. Each entry captures the tradeoff so a future maintainer can judge whether the reason still applies before reverting.
 
 ### Task-agnostic transport
-The bot interprets only `/start` (identity bootstrap) and `/bolletta` (usage, answered without the agent so it works with the tokens gone: see README "Usage: /bolletta"). Every other slash-command flows through as a `COMMAND` event — the consuming agent defines the vocabulary (`/draft`, `/publish`, anything). A new consumer-side command never requires a bot change.
+The bot interprets only `/start` (identity bootstrap), `/bolletta` (usage), `/stop`, `/status`, `/allow` and `/chats` (the groups it listens in): answered without the agent, so they work with the tokens gone and the agent never changes who reaches it (see README). Every other slash-command flows through as a `COMMAND` event — the consuming agent defines the vocabulary (`/draft`, `/publish`, anything). A new consumer-side command never requires a bot change.
 
 ### No `bot.trust` layer
 claude-ircbot carries a services-auth second-layer check because IRC nicks are spoofable. Telegram identity is numeric and BotFather-enforced, so a single `.env` allowlist on `(user_id, chat_id)` is sufficient. Don't add a second trust layer — it would duplicate the protocol-level guarantee.
@@ -162,7 +162,7 @@ The permission hook is shipped code, not maintainer-session config. Putting it n
 Skills live in the consumer's `.claude/skills/`. The session's cwd is the consumer project, so that's where Claude Code looks. Ritual skills (`start`, `close`) reference bridge paths but they're the *consumer's* skills for operating the bridge — each consumer clones its own. Considered: branch-per-consumer in the bridge repo hosting skills; rejected because it drags consumer config into bridge git history.
 
 ### Auto-allow DM chats for authorized users
-Telegram private chats have `chat_id == user_id`. An allowlisted user DMing the bot (for `/start` bootstrap, for receiving perm-prompt DMs) is by definition in a chat the bridge should accept. `ALLOWED_CHAT_IDS` is extended at bot init with `ALLOWED_USER_IDS` so this works without operator intervention. Group chat_ids still come from `.env` explicitly.
+Telegram private chats have `chat_id == user_id`. An allowlisted user DMing the bot (for `/start` bootstrap, for receiving perm-prompt DMs) is by definition in a chat the bridge should accept. So a chat passes when it is in `chats.json` or is the DM of an allowed user, without operator intervention. Groups come only from `chats.json`.
 
 ### One bridge checkout, N bot instances
 Not one clone per consumer. One shared bridge code path on the host, N systemd units, each with its own `CLAUDE_TGBOT_CONSUMER_DIR` + own bot token. Consumer repos carry concrete systemd units; the bridge ships only the `.example` template. Two consumers on the same host = two unit names (e.g. `claude-<consumer1>-bot.service`, `claude-<consumer2>-bot.service`), zero code duplication.

@@ -38,12 +38,12 @@ Monitor(
 ### 3. Resolve the allowed chat id and `tg-send`
 
 ```bash
-CHAT_ID=$(grep -m1 '^TELEGRAM_ALLOWED_CHAT_IDS=' .env | cut -d= -f2 | tr -d '\r' | cut -d, -f1)
+CHAT_ID=$(grep -m1 '^TELEGRAM_ADMIN_USER_IDS=' .env | cut -d= -f2 | tr -d '\r' | cut -d, -f1)
 TG_SEND="$(dirname "$(readlink -f .claude/hooks/gate-permission.py)")/../bin/tg-send"
 echo "chat_id=$CHAT_ID tg_send=$TG_SEND"
 ```
 
-The chat is the first id in the list — the primary chat (usually the group, sometimes an operator DM). `tg-send` is found through the hook symlink, which points into the bridge checkout.
+The chat is the first admin's DM (a private chat_id equals the user_id). `tg-send` is found through the hook symlink, which points into the bridge checkout.
 
 ### 4. Ack in Telegram
 

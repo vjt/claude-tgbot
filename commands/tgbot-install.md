@@ -128,7 +128,6 @@ TELEGRAM_BOT_TOKEN=$TOKEN
 TELEGRAM_BOT_USERNAME=<pending>
 TELEGRAM_ADMIN_USER_IDS=
 TELEGRAM_PUBLISHER_USER_IDS=
-TELEGRAM_ALLOWED_CHAT_IDS=
 EOF
 ```
 
@@ -160,7 +159,7 @@ Tell the user:
 
 > **Bot is running. Now:**
 > 1. Open Telegram, DM your new bot directly. Send `/start`. The bot will reply with `your user_id is N, chat_id is M`. **Note both numbers — this is your admin identity.**
-> 2. Add the bot to the group you want it to operate in. In that group, send `/start` — the bot replies again with the group's `chat_id` (a negative number). **Note that number.**
+> 2. (Optional) Add the bot to the group you want it to operate in: you will let it in with `/allow@<bot>` once setup is done.
 > 3. (Optional) If a second person will drive the bot as a publisher (non-admin), have them DM `/start` too and note their user_id.
 > 4. When you have all ids, tell me to continue.
 
@@ -176,7 +175,6 @@ Use `AskUserQuestion` (sequentially):
 
 1. "Admin user_id (the primary operator — you):"
 2. "Publisher user_id (second authorized user, or leave blank):"
-3. "Chat_id (group or DM the bot operates in — usually the group, a negative number):"
 
 Validate they parse as integers. On parse failure, re-prompt.
 
@@ -188,10 +186,11 @@ TELEGRAM_BOT_TOKEN=$TOKEN
 TELEGRAM_BOT_USERNAME=<pending>
 TELEGRAM_ADMIN_USER_IDS=$ADMIN_ID
 TELEGRAM_PUBLISHER_USER_IDS=$PUBLISHER_ID
-TELEGRAM_ALLOWED_CHAT_IDS=$CHAT_ID
 EOF
 chmod 600 .env
 ```
+
+After the restart in step 11, the admin types `/allow@<bot>` in the group: groups live in `chats.json`, never in `.env`.
 
 ### 8. Install consumer `.claude/` — hook, settings, skills
 
