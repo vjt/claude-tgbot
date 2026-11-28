@@ -1,0 +1,13 @@
+{
+  "name": "claude-tgbot",
+  "description": "claude-tgbot: a Telegram bridge for a Claude Code session",
+  "owner": {
+    "name": "vjt"
+  },
+  "plugins": [
+    {
+      "name": "claude-tgbot",
+      "source": "./"
+    }
+  ]
+}
