@@ -313,7 +313,7 @@ EXACT = {"rm", "mv", "cp", "dd", "tee", "chmod", "chown", "ln", "curl", "wget", 
 
 
 def bash_hint(simple):
-    """Narrowest reasonable rule for one simple command. Leading VAR=value stay literal (vjt 2026-11-26: they
+    """Narrowest reasonable rule for one simple command. Leading VAR=value stay literal (they
     used to become `VAR=x *`, i.e. any command); interpreters pin the script, or `-m module`; `-c code` and the
     EXACT programs stay exact, and so does a command with an option before its subcommand (git -C dir log); others
     pin the program and a subcommand word, `*` only for what follows."""

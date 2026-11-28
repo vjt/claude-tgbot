@@ -379,7 +379,7 @@ def _stop_agent() -> str:
 
 async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/stop — interrupt the agent's turn. Admins and publishers: whoever is waiting on an answer that
-    does not come (vjt, 2026-11-27). Viewers carry no authority."""
+    does not come. Viewers carry no authority."""
     ok, _ = _authorize(update)
     if not ok:
         await _deny(update, "COMMAND")
@@ -631,7 +631,7 @@ _BASE_FIELDS = {"message_id", "date", "chat", "from", "sender_chat", "reply_to_m
 
 async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Anything the handlers above do not take (sticker, video, location, …). Without this the bridge
-    dropped it in silence: vjt's msg 17890, 2026-11-27. It reaches the agent as a MSG whose text names
+    would drop it in silence. It reaches the agent as a MSG whose text names
     what arrived, so no consumer has to learn a new event."""
     ok, reason = _authorize(update)
     if not ok:
@@ -914,7 +914,7 @@ def main() -> int:
         app.run_polling(
             allowed_updates=Update.ALL_TYPES,
             # Messages that arrived while the bridge was down are thrown away unless the consumer says
-            # TELEGRAM_KEEP_PENDING=1: an agent bridging people (a consumer) must not lose what they wrote
+            # TELEGRAM_KEEP_PENDING=1: an agent bridging people must not lose what they wrote
             # during a restart or a reboot; Telegram keeps them 24 h.
             drop_pending_updates=(ENV.get("TELEGRAM_KEEP_PENDING") or os.environ.get("TELEGRAM_KEEP_PENDING")) != "1",
             stop_signals=(signal.SIGINT, signal.SIGTERM),

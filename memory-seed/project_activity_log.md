@@ -23,7 +23,7 @@ For anything older than the 14-day window: grep the raw session transcripts at `
 <!-- Add `### YYYY-MM-DD` headings with bullet entries as sessions produce events worth keeping. Example:
 
 ### 2026-04-24 (Friday)
-- Bot online first time — first boot.
-- Commit: `abc1234 content: first post migrated from WordPress`.
+- Bot online for the first time.
+- Commit: `abc1234 docs: first page`.
 
 End example. -->

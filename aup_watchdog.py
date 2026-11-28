@@ -79,9 +79,7 @@ POLL_SEC = 2
 DEBOUNCE_SEC = 60           # any clear — AUP / idle / context — holds this window
                             # (must be ≥ PRE_CLEAR_WARN_SEC + POST_CLEAR_WAIT + buffer)
 IDLE_SEC = 1200             # 20 min of no jsonl writes = idle
-# Context, in tokens, at which a /clear pays for itself. It replaces a count
-# of 200 assistant transcript lines, which cleared the agent at ~160k of a 1M
-# window (vjt 2026-11-23).
+# Context, in tokens, at which a /clear pays for itself.
 MAX_CTX_TOKENS = 300000
 IDLE_MIN_TURNS = 30         # skip IDLE fire unless this many assistant turns accumulated
                             # since last clear — post-scrub /start bootstrap alone
@@ -299,7 +297,7 @@ def inject_scrub(pane: str, prompt: str) -> bool:
     """After /clear settles, type the scrub prompt into CC's input and submit.
 
     Previously used `tmux paste-buffer` + Enter — looked atomic but lost
-    chars: on the Pi, /clear's Ink/React rerender still ran past
+    chars: on a slow host, /clear's Ink/React rerender still ran past
     POST_CLEAR_WAIT and swallowed the paste, so only the Enter registered
     (empty submit). New approach:
 
