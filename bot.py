@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -71,7 +72,7 @@ OUTBOX = CONSUMER_DIR / "outbox"
 # The bot interprets six commands directly: /start (identity bootstrap), /stop
 # (interrupt the agent's turn), /status (is it working, what is queued), /users,
 # /chats and /allow (who reaches it), and with TELEGRAM_USAGE=1 a seventh, the usage
-# (see USAGE below): all but /start without the agent, so they work when it is busy
+# (see USAGE below), with TELEGRAM_CLEAR_CMD /clear (see CLEAR_CMD): all but /start without the agent, so they work when it is busy
 # or out of tokens, and the agent never gets to change who reaches it. Every other
 # slash-command flows through as a COMMAND event — the agent owns the vocabulary, so
 # adding a new command never requires a bot change.
@@ -120,6 +121,11 @@ _keep = ENV.get("TELEGRAM_KEEP_DAYS") or os.environ.get("TELEGRAM_KEEP_DAYS") or
 KEEP_DAYS = int(_keep) if _keep.isdigit() else None  # 0 = keep forever; None = bad value, reported at start
 if USAGE:
     RESERVED_COMMANDS.add(USAGE_CMD)
+# /clear, opt-in: the command that asks the agent's watchdog for a /clear, run without a shell, e.g.
+# `systemctl --user kill -s SIGUSR1 claude-watchdog@<name>` (github.com/vjt/claude-watchdog). Admins only.
+CLEAR_CMD = ENV.get("TELEGRAM_CLEAR_CMD") or os.environ.get("TELEGRAM_CLEAR_CMD") or ""
+if CLEAR_CMD:
+    RESERVED_COMMANDS.add("clear")
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
 AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
 
@@ -405,6 +411,36 @@ async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await m.reply_text(text)
     log("<", f"COMMAND /stop chat={update.effective_chat.id} {_tail(update)}")
     log(">", f"STOP chat={update.effective_chat.id} {text!r}")
+
+
+def _clear_agent() -> str:
+    """Run TELEGRAM_CLEAR_CMD. The watchdog does the rest: it warns the agent, waits for the turn to end,
+    then types /clear and the resume prompt."""
+    try:
+        r = subprocess.run(shlex.split(CLEAR_CMD), capture_output=True, text=True, timeout=10)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return T("clear.failed", err=type(e).__name__)
+    if r.returncode:
+        err = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+        return T("clear.failed", err=err[:200])
+    return T("clear.done")
+
+
+async def on_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/clear — ask the watchdog to clear the agent's context. Admins only: it throws away what the
+    agent has not written down."""
+    ok, _ = _authorize(update)
+    if not ok:
+        await _deny(update, "COMMAND")
+        return
+    m = update.effective_message
+    if not m:
+        return
+    admin = _role_of(update.effective_user.id) == "admin"
+    text = await asyncio.to_thread(_clear_agent) if admin else T("clear.forbidden")
+    await m.reply_text(text)
+    log("<", f"COMMAND /clear chat={update.effective_chat.id} {_tail(update)}")
+    log(">", f"CLEAR chat={update.effective_chat.id} {text!r}")
 
 
 def _status_text(admin: bool) -> str:
@@ -894,7 +930,8 @@ async def _post_init(app: Application) -> None:
     try:
         cmds = list(await app.bot.get_my_commands())
         ours = ([BotCommand(USAGE_CMD, T("cmd.usage"))] if USAGE else []) + [
-            BotCommand(c, T(f"cmd.{c}")) for c in ("stop", "status", "users", "chats", "allow")]
+            BotCommand(c, T(f"cmd.{c}")) for c in ("stop", "status", "users", "chats", "allow")] + (
+            [BotCommand("clear", T("cmd.clear"))] if CLEAR_CMD else [])
         mine = {c.command for c in ours}
         # the usage command an earlier run registered, in any language, when this one does not
         stale = {(strings.text(lang, "usage.command"), strings.text(lang, "cmd.usage")) for lang in strings.LANGS}
@@ -947,6 +984,8 @@ def main() -> int:
     if USAGE:
         app.add_handler(CommandHandler(USAGE_CMD, on_usage))
     app.add_handler(CommandHandler("stop", on_stop))
+    if CLEAR_CMD:
+        app.add_handler(CommandHandler("clear", on_clear))
     app.add_handler(CommandHandler("status", on_status))
     app.add_handler(CommandHandler("allow", on_allow))
     app.add_handler(CommandHandler("chats", on_chats))
