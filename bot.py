@@ -9,7 +9,7 @@ outbound goes through bin/tg-send, which calls the Bot API directly.
 Events emitted to stdout (one line each, JSON-quoted text fields):
   READY
   MSG <chat_id> <msg_id> <json_text> user=<username>
-  DOCUMENT <chat_id> <msg_id> <path> user=<username>
+  DOCUMENT <chat_id> <msg_id> <path> user=<username>   (videos and video notes too)
   PHOTO <chat_id> <msg_id> <path> user=<username>
   VOICE <chat_id> <msg_id> <path> duration=<s> user=<username>
   COMMAND <chat_id> <msg_id> <cmd> args=<json_args> user=<username>
@@ -889,15 +889,17 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _deny(update, "DOCUMENT")
         return
     m = update.effective_message
-    if not m or not m.document:
+    # Videos and video notes come in as documents too: same inbox, same event.
+    doc = m and (m.document or m.video or m.video_note)
+    if not doc:
         return
-    doc = m.document
     if doc.file_size and doc.file_size > MAX_FILE_BYTES:
         await m.reply_text(T("file.too_big", mb=MAX_FILE_BYTES // (1024*1024)))
         emit("ERROR", "document-too-big", f"size={doc.file_size}")
         return
     try:
-        path = await _download_to_inbox(doc.file_id, doc.file_name or "doc.bin", context.bot)
+        name = getattr(doc, "file_name", None) or (f"video_{doc.file_unique_id}.mp4" if doc is not m.document else "doc.bin")
+        path = await _download_to_inbox(doc.file_id, name, context.bot)
     except Exception as e:
         emit("ERROR", "document-download", repr(e))
         return
@@ -1169,7 +1171,7 @@ def main() -> int:
     app.add_handler(CommandHandler("chats", on_chats))
     app.add_handler(CommandHandler("users", on_users))
     app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
-    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.VIDEO_NOTE, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))

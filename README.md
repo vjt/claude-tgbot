@@ -123,7 +123,7 @@ The budget line is `ceiling(reset_ts, now_ts)` from the Python file `TELEGRAM_BU
 ```
 READY
 MSG       <chat_id> <msg_id> <json_text>        user=<username> role=<admin|publisher|viewer>
-DOCUMENT  <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<…>
+DOCUMENT  <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<…>   (videos and video notes too)
 PHOTO     <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<…>
 VOICE     <chat_id> <msg_id> <local_path> duration=<s> [caption=<json>] user=<username> role=<…>
 COMMAND   <chat_id> <msg_id> <cmd> args=<json>  user=<username> role=<…>
