@@ -14,4 +14,4 @@ case "$dir" in
 esac
 
 # strip leading slash, swap / and . for -, prepend -
-printf -- '-%s\n' "$(printf '%s' "${dir#/}" | sed 's/[/.]/-/g')"
+printf '%s\n' "$dir" | sed 's/[^A-Za-z0-9]/-/g'
