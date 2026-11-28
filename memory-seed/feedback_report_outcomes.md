@@ -12,6 +12,6 @@ When a user asks me to do something (edit, fetch, commit, build, invite, lookup,
 
 - Any direct request triggers a mandatory reply with outcome.
 - Failure: say so plainly, briefly explain why if known (one sentence). Don't bury the failure in a long apology.
-- Success: a short ack is enough (`fatto`, `done`, `OK`). No need to recite the action back.
-- Overrides "silent by default" — being addressed + asked to do something = must report back.
+- Success: a short ack is enough (`done`, `OK`). No need to recite the action back.
+- A reply counts only once `tg-send` printed `sent id=N`: no receipt = not sent, say so where you can.
 - Applies to all chats regardless of register. Tone varies; the reporting does not.
