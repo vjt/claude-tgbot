@@ -1,6 +1,6 @@
 ---
 name: start
-description: Bootstrap the bot-driven Claude Code session. Confirms bridge + watchdog are alive, makes sure Telegram events reach the session (the watchd "tg" watch, Monitor as fallback), then greets the first admin.
+description: Bootstrap the bot-driven Claude Code session. Confirms the bridge is alive, makes sure Telegram events reach the session (the watchd "tg" watch, Monitor as fallback), then greets the first admin.
 ---
 
 # start
@@ -11,7 +11,7 @@ All paths in this skill are relative to the consumer directory — the cwd where
 
 ## Steps
 
-### 1. Find the plugin and confirm bridge + watchdog are up
+### 1. Find the plugin and confirm the bridge is up
 
 The hooks in `.claude/hooks/` are symlinks into the plugin, so they lead to its `bin/`:
 
@@ -19,12 +19,12 @@ The hooks in `.claude/hooks/` are symlinks into the plugin, so they lead to its 
 PLUGIN="$(dirname "$(readlink -f .claude/hooks/gate-permission.py)")/.."
 echo "plugin=$PLUGIN"
 # systemd
-B="$(sh "$PLUGIN/bin/unit-name.sh" systemd)"; systemctl --user is-active "$B.service" "$B-watchdog.service"
+B="$(sh "$PLUGIN/bin/unit-name.sh" systemd)"; systemctl --user is-active "$B.service"
 # FreeBSD
-B="$(sh "$PLUGIN/bin/unit-name.sh" freebsd)"; service "$B" status; service "${B}_watchdog" status
+B="$(sh "$PLUGIN/bin/unit-name.sh" freebsd)"; service "$B" status
 ```
 
-Both should be active. (If the install used `CLAUDE_TGBOT_NAME`, set it the same way first.) If either is down, report it in the ack — don't try to restart the daemons yourself; that's the operator's call, through the service manager.
+It should be active. (If the install used `CLAUDE_TGBOT_NAME`, set it the same way first.) If it is down, report it in the ack — don't try to restart it yourself; that's the operator's call, through the service manager.
 
 ### 2. Make sure the events reach you
 

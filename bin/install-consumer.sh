@@ -58,7 +58,6 @@ print("watchd: 'tg' watch added to .claude/watchd.json")
 EOF
 
 touch .gitignore
-for p in .env users.json chats.json perm/ busy.json reacted.json inbox/ bot.log bot.stdout.log \
-         aup_watchdog.log bot.pid aup_watchdog.pid; do
+for p in .env users.json chats.json perm/ busy.json reacted.json inbox/ bot.log bot.stdout.log bot.pid; do
   grep -qxF "$p" .gitignore || { echo "$p" >> .gitignore; echo "gitignore: $p"; }
 done

@@ -1,10 +1,10 @@
 ---
-description: Point an installed claude-tgbot consumer at the plugin version now installed — units, hook links, dependencies, memory seed — and restart its services.
+description: Point an installed claude-tgbot consumer at the plugin version now installed — unit, hook links, dependencies, memory seed — and restart its service.
 ---
 
 # /tgbot-update
 
-Run this **after** updating the plugin itself with Claude Code: `/plugin update claude-tgbot` (or from the `/plugin` menu). Never `git pull` inside the plugin's directory: Claude Code manages it, and each version lives in its own directory, so the consumer's units and hook links must be moved to the new one — that is what this command does.
+Run this **after** updating the plugin itself with Claude Code: `/plugin update claude-tgbot` (or from the `/plugin` menu). Never `git pull` inside the plugin's directory: Claude Code manages it, and each version lives in its own directory, so the consumer's unit and hook links must be moved to the new one — that is what this command does.
 
 The plugin's directory is `${CLAUDE_PLUGIN_ROOT}`: Claude Code fills it in in the commands below. If it reaches the shell empty, **stop** and ask the user where the plugin is — never guess the path. If the consumer was installed with `CLAUDE_TGBOT_NAME=<name>`, put it in front of every command below too.
 
@@ -25,16 +25,18 @@ Abort if the first line printed. The link shows the plugin version the consumer 
 ~/.venv-tgbot/bin/pip install --quiet -r "${CLAUDE_PLUGIN_ROOT}/requirements.txt"
 ```
 
-### 3. Re-render the units against this version, restart them
+### 3. Re-render the unit against this version, restart it
 
 ```bash
 sh "${CLAUDE_PLUGIN_ROOT}/bin/detect-platform.sh"
 ```
 
-- **systemd:** `bash "${CLAUDE_PLUGIN_ROOT}/bin/install-systemd.sh" --render-only bot watchdog`
-- **freebsd:** `env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh "${CLAUDE_PLUGIN_ROOT}/bin/install-freebsd.sh" --render-only bot watchdog`
+- **systemd:** `bash "${CLAUDE_PLUGIN_ROOT}/bin/install-systemd.sh" --render-only bot`
+- **freebsd:** `env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh "${CLAUDE_PLUGIN_ROOT}/bin/install-freebsd.sh" --render-only bot`
 
-`--render-only` rewrites the unit files and restarts the services that are running, without enabling anything (that was done at install).
+`--render-only` rewrites the unit file and restarts the service if it is running, without enabling anything (that was done at install).
+
+An install from before the watchdog left this plugin also has a `<name>-watchdog` unit (FreeBSD `<name>_watchdog`) running a file this version no longer ships: with the user's approval, disable and remove it, and point them at [claude-watchdog](https://github.com/vjt/claude-watchdog) (README, "Watchdog").
 
 ### 4. Hook links, skills, watch, .gitignore
 
@@ -55,10 +57,10 @@ Idempotent — adds any new seed files the update introduced, never overwrites e
 ### 6. Verify
 
 ```bash
-B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd)"; systemctl --user is-active "$B.service" "$B-watchdog.service"
+B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd)"; systemctl --user is-active "$B.service"
 # freebsd:
-B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" freebsd)"; service "$B" status; service "${B}_watchdog" status
+B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" freebsd)"; service "$B" status
 tail -5 bot.stdout.log
 ```
 
-Both active, `READY` and no fresh `ERROR` / `FATAL` in the log → done. Tell the user that hook changes take effect in a new Claude session.
+Active, `READY` and no fresh `ERROR` / `FATAL` in the log → done. Tell the user that hook changes take effect in a new Claude session.

@@ -1,12 +1,12 @@
 ---
-description: Interactive two-phase installer for claude-tgbot. Sets up a Telegram bridge + watchdog + hooks + watchd watch + memory seed for the current Claude Code session.
+description: Interactive two-phase installer for claude-tgbot. Sets up a Telegram bridge + hooks + watchd watch + memory seed for the current Claude Code session.
 ---
 
 # /tgbot-install
 
 Install the claude-tgbot bridge so this session can be driven from Telegram.
 
-The install is **two-phase**: phase A starts a bot with only its token, so the user can DM it and learn their user_id; phase B writes `users.json` with that admin, wires the hooks, the watchd watch and the watchdog, and seeds the session's memory. Between phases, instruct the user clearly and wait for their input.
+The install is **two-phase**: phase A starts a bot with only its token, so the user can DM it and learn their user_id; phase B writes `users.json` with that admin, wires the hooks and the watchd watch, and seeds the session's memory. Between phases, instruct the user clearly and wait for their input.
 
 Consumer dir is **`$PWD`** (the cwd where `claude` was launched). Don't `cd` elsewhere during install — paths are consumer-relative.
 
@@ -22,7 +22,7 @@ Any failure here = **stop**. Tell the user exactly what went wrong and how to fi
 
 ### 0.1 tmux required
 
-The watchdog, `/stop`, `/status` and the permission hook find the claude pane through tmux.
+`/stop`, `/status` and the permission hook find the claude pane through tmux.
 
 ```bash
 sh "${CLAUDE_PLUGIN_ROOT}/bin/detect-tmux.sh"
@@ -71,13 +71,13 @@ If output is `Linger=no`, **stop** and tell the user to run once (requires sudo)
 
 ### 0.6 Service names
 
-Several consumers fit on one host: each gets its own services, named after the consumer dir.
+Several consumers fit on one host: each gets its own service, named after the consumer dir.
 
 ```bash
 sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd   # or: freebsd
 ```
 
-Tell the user the name (systemd: `<name>.service` and `<name>-watchdog.service`; FreeBSD: `<name>` and `<name>_watchdog`). If it is taken by another consumer, or they want another, they pick one and every install command below runs with `CLAUDE_TGBOT_NAME=<name>` in front (the `/start` skill needs it too).
+Tell the user the name (systemd: `<name>.service`; FreeBSD: `<name>`). If it is taken by another consumer, or they want another, they pick one and every install command below runs with `CLAUDE_TGBOT_NAME=<name>` in front (the `/start` skill needs it too).
 
 ---
 
@@ -137,7 +137,7 @@ python3 -m venv ~/.venv-tgbot
 
 One venv per host, shared by every consumer. Another path: `VENV=<path>` in front of the install commands below.
 
-### 4. Install + start the bridge service only (the watchdog comes in phase B)
+### 4. Install + start the bridge service
 
 **systemd:**
 
@@ -209,13 +209,7 @@ sh "${CLAUDE_PLUGIN_ROOT}/bin/install-memory.sh" "$PWD"
 
 Idempotent: only writes files that don't already exist in `~/.claude/projects/<encoded-cwd>/memory/`, and only adds index lines to `MEMORY.md`. More examples, not installed: `${CLAUDE_PLUGIN_ROOT}/examples/memory/`.
 
-### 10. Install + start the watchdog
-
-**systemd:** `bash "${CLAUDE_PLUGIN_ROOT}/bin/install-systemd.sh" watchdog`
-
-**freebsd** (sudo): `env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh "${CLAUDE_PLUGIN_ROOT}/bin/install-freebsd.sh" watchdog`
-
-### 11. Restart the bridge to pick up users.json
+### 10. Restart the bridge to pick up users.json
 
 ```bash
 B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd)"; systemctl --user restart "$B.service"; systemctl --user is-active "$B.service"
@@ -223,13 +217,15 @@ B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd)"; systemctl --user res
 B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" freebsd)"; sudo service "$B" restart; service "$B" status
 ```
 
-### 12. Final handoff
+### 11. Final handoff
 
 Tell the user:
 
-> Done: bridge + watchdog running, hooks wired, watchd watch in place, memory seeded.
+> Done: bridge running, hooks wired, watchd watch in place, memory seeded.
 >
-> Next: exit this Claude session and start `claude` again here, inside tmux, so Claude Code loads the new hooks; then run `/start`. It checks the services, makes sure the `tg` watch runs, and greets you on Telegram.
+> A session meant to run for days wants [claude-watchdog](https://github.com/vjt/claude-watchdog) alongside (README, "Watchdog").
+>
+> Next: exit this Claude session and start `claude` again here, inside tmux, so Claude Code loads the new hooks; then run `/start`. It checks the service, makes sure the `tg` watch runs, and greets you on Telegram.
 >
 > **Always start the session from this directory** — the `.env`, `users.json`, the hooks and the memory are all resolved against it.
 

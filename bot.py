@@ -342,7 +342,7 @@ async def on_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _agent_pane() -> str | None:
-    """The tmux pane running claude in AGENT_DIR. Exact match only, no fallback like the aup_watchdog's:
+    """The tmux pane running claude in AGENT_DIR. Exact match only, no fallback:
     /stop must never hit another agent."""
     try:
         out = subprocess.run(["tmux", "list-panes", "-a", "-F",

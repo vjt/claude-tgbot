@@ -1,5 +1,5 @@
 ---
-description: Remove a claude-tgbot consumer's services, hook links, skills and watch. Preserves .env, users, groups and memory unless the user opts to wipe.
+description: Remove a claude-tgbot consumer's service, hook links, skills and watch. Preserves .env, users, groups and memory unless the user opts to wipe.
 ---
 
 # /tgbot-uninstall
@@ -14,7 +14,7 @@ The plugin's directory is `${CLAUDE_PLUGIN_ROOT}`: Claude Code fills it in in th
 
 Use `AskUserQuestion`:
 
-- "Uninstall claude-tgbot from `$PWD`? This stops and removes its services, the hook links, the skills and the `tg` watch."
+- "Uninstall claude-tgbot from `$PWD`? This stops and removes its service, the hook links, the skills and the `tg` watch."
 - Options: `yes, proceed` / `no, abort`
 
 Abort on no.
@@ -25,8 +25,8 @@ Abort on no.
 
 ```bash
 B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd)"
-systemctl --user disable --now "$B.service" "$B-watchdog.service"
-rm -f ~/.config/systemd/user/"$B.service" ~/.config/systemd/user/"$B-watchdog.service"
+systemctl --user disable --now "$B.service"
+rm -f ~/.config/systemd/user/"$B.service"
 systemctl --user daemon-reload
 ```
 
@@ -34,9 +34,9 @@ systemctl --user daemon-reload
 
 ```bash
 B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" freebsd)"
-sudo service "$B" stop; sudo service "${B}_watchdog" stop
-sudo sysrc -x "${B}_enable" "${B}_watchdog_enable"
-sudo rm -f "/usr/local/etc/rc.d/$B" "/usr/local/etc/rc.d/${B}_watchdog"
+sudo service "$B" stop
+sudo sysrc -x "${B}_enable"
+sudo rm -f "/usr/local/etc/rc.d/$B"
 ```
 
 ### 3. Remove the consumer's .claude/ bits
@@ -69,11 +69,9 @@ Use `AskUserQuestion`:
 If yes:
 
 ```bash
-rm -f .env users.json chats.json busy.json reacted.json bot.log bot.stdout.log aup_watchdog.log bot.pid aup_watchdog.pid
+rm -f .env users.json chats.json busy.json reacted.json bot.log bot.stdout.log bot.pid
 rm -rf inbox/ perm/
 ```
-
-`scrub_prompt.txt`, if there is one, is the user's: leave it.
 
 ### 5. Ask about memory wipe
 
@@ -95,6 +93,6 @@ Don't touch `~/.venv-tgbot` — other consumers on this host may share it. Tell 
 
 Tell the user:
 
-> Uninstalled. Services stopped and removed, hook links and `tg` watch gone.
+> Uninstalled. Service stopped and removed, hook links and `tg` watch gone.
 > Kept (unless you opted to wipe): `.env`, `users.json`, `chats.json`, logs, `inbox/`, memory.
 > To remove the plugin itself: `/plugin uninstall claude-tgbot`.

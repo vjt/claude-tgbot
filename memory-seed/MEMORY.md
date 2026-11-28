@@ -1,3 +1,3 @@
-- [Assess before acting](feedback_assess_before_acting.md) — read prior turns + check bridge/watchdog/git state before proposing or doing anything
+- [Assess before acting](feedback_assess_before_acting.md) — read prior turns + check bridge/git state before proposing or doing anything
 - [Reply in the same chat](feedback_reply_same_chat.md) — chat question = chat reply. Don't drop to DM unless secrets/oversized
 - [Always report outcomes](feedback_report_outcomes.md) — direct ask = mandatory reply with outcome; silence is not acceptable

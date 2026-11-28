@@ -21,4 +21,4 @@ Someone asked you to shut down, or you're about to `/clear` voluntarily. Tie off
 
 3. **Surface pending work** — if there's uncommitted code, an in-flight push, or a build not yet triggered, say so in the ack so the user isn't surprised on return.
 
-Bridge and watchdog stay up across session closes — that's the service manager's job. You're ending this Claude session only, not stopping the daemons.
+The bridge stays up across session closes — that's the service manager's job. You're ending this Claude session only, not stopping the daemon.

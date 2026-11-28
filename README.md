@@ -6,7 +6,7 @@ A minimal, task-agnostic Telegram bridge that lets a [Claude Code](https://www.a
 
 The bridge process (`bot.py`) writes every inbound Telegram event to stdout, one line each; the session hears those lines through [watchd](https://github.com/vjt/claude-watchd) (or the `Monitor` tool) and answers with `bin/tg-send`, which calls the Bot API directly. The bridge knows nothing about what the agent does: every slash command it does not answer itself reaches the agent as a `COMMAND` event, so a new verb in your workflow never needs a bridge change.
 
-**Bridge = pure code, the consumer owns everything else.** The consumer is the directory the session runs in. Its `.env` (the token), `users.json` and `chats.json` (who reaches the agent), the logs and the attachment inbox all live there; `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` and resolves every runtime path against it. One plugin checkout serves N consumers on a host: N bot tokens, N service pairs, named after each consumer.
+**Bridge = pure code, the consumer owns everything else.** The consumer is the directory the session runs in. Its `.env` (the token), `users.json` and `chats.json` (who reaches the agent), the logs and the attachment inbox all live there; `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` and resolves every runtime path against it. One plugin checkout serves N consumers on a host: N bot tokens, N services, named after each consumer.
 
 Not a one-click deploy: this is infrastructure, run it on a host you control.
 
@@ -23,8 +23,8 @@ You need: Linux with systemd user services (lingering on) or FreeBSD, `tmux`, `p
 3. **Run `/tgbot-install`.** It walks you through @BotFather; you write the token into `.env` yourself, from a shell of your own (it never goes through the conversation). It creates `~/.venv-tgbot`, installs and starts the bridge service.
 4. **DM your bot `/start`.** It answers with your `user_id`; tell it to the installer, which writes `users.json` with you as the admin.
 5. **Groups:** add the bot to a group and type `/allow@<yourbot>` there. Other people: they DM the bot `/start`, you get a DM with 👤 publisher / 👁 viewer / ❌ no buttons.
-6. **Hooks:** the installer links `gate-permission.py`, `permission.py` and `turn.py` into `.claude/hooks/` and wires them in `.claude/settings.json` (or tells you what to merge into yours), adds the watchd `tg` watch to `.claude/watchd.json`, starts the watchdog and seeds the session's memory.
-7. **Start the session:** exit and start `claude` again in the consumer dir, inside tmux (hooks load at start), then run `/start`. It checks the services, makes sure the watch runs and greets you on Telegram.
+6. **Hooks:** the installer links `gate-permission.py`, `permission.py` and `turn.py` into `.claude/hooks/` and wires them in `.claude/settings.json` (or tells you what to merge into yours), adds the watchd `tg` watch to `.claude/watchd.json` and seeds the session's memory.
+7. **Start the session:** exit and start `claude` again in the consumer dir, inside tmux (hooks load at start), then run `/start`. It checks the service, makes sure the watch runs and greets you on Telegram.
 
 Later: `/tgbot-update` after `/plugin update claude-tgbot`; `/tgbot-uninstall` to remove it (it keeps `.env`, users and memory unless you ask).
 
@@ -34,9 +34,8 @@ Later: `/tgbot-update` after `/plugin update claude-tgbot`; `/tgbot-uninstall` t
 - **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, `ERROR`, `FATAL`). The service appends it to `<consumer>/bot.stdout.log`; watchd tails that file for the session's whole life.
 - **Outbound through `bin/tg-send`** — the bridge only receives. Every send is a synchronous Bot API call that prints a receipt.
 - **Hooks** — a permission gate and Claude Code's permission dialog as Telegram DMs with buttons, 👀 on the messages the agent has seen and "typing…" while it works.
-- **Watchdog** (`aup_watchdog.py`, optional but installed by default) — injects `/clear` into the session's tmux pane on a usage-policy refusal, a large context or a long idle.
 
-Single external dependency for the bridge: `python-telegram-bot`. `tg-send`, the hooks and the watchdog run on the system `python3`, stdlib only.
+Single external dependency for the bridge: `python-telegram-bot`. `tg-send` and the hooks run on the system `python3`, stdlib only.
 
 ## Files in the consumer dir
 
@@ -51,7 +50,6 @@ Single external dependency for the bridge: `python-telegram-bot`. `tg-send`, the
 | `outbox/` | what the agent sends with `tg-send`: message bodies, files | the agent |
 | `perm/` | pending permission requests and their answers | hooks + bridge |
 | `busy.json`, `reacted.json` | "typing…" chats, messages that got 👀 | `turn.py` |
-| `scrub_prompt.txt` | optional: typed into the pane after each `/clear` | you |
 | `.claude/hooks/*.py` | links into the plugin's `hooks/` | installer |
 | `.claude/watchd.json` | the `tg` watch | installer |
 
@@ -239,35 +237,21 @@ The installer does it (links in `.claude/hooks/`, entries from [`rc-templates/se
 
 ## Service units
 
-`bin/install-systemd.sh` (Linux) and `bin/install-freebsd.sh` (FreeBSD) render `rc-templates/` for the consumer in `$PWD`, with names from `bin/unit-name.sh`: `<name>` is the consumer dir's basename, or `CLAUDE_TGBOT_NAME`.
-
-| | bridge | watchdog |
-|---|---|---|
-| systemd (user) | `claude-tgbot-<name>.service` | `claude-tgbot-<name>-watchdog.service` |
-| FreeBSD rc.d | `claude_tgbot_<name>` | `claude_tgbot_<name>_watchdog` |
+`bin/install-systemd.sh` (Linux) and `bin/install-freebsd.sh` (FreeBSD) render `rc-templates/` for the consumer in `$PWD`, with names from `bin/unit-name.sh`: `claude-tgbot-<name>.service` (systemd, user) or `claude_tgbot_<name>` (FreeBSD rc.d), where `<name>` is the consumer dir's basename, or `CLAUDE_TGBOT_NAME`.
 
 ```bash
-bash /path/to/claude-tgbot/bin/install-systemd.sh both            # render, enable, start
-bash /path/to/claude-tgbot/bin/install-systemd.sh --render-only both   # re-render, restart if running
-env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh /path/to/claude-tgbot/bin/install-freebsd.sh both
+bash /path/to/claude-tgbot/bin/install-systemd.sh bot                 # render, enable, start
+bash /path/to/claude-tgbot/bin/install-systemd.sh --render-only bot   # re-render, restart if running
+env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh /path/to/claude-tgbot/bin/install-freebsd.sh bot
 ```
 
-They refuse to overwrite a unit that belongs to another consumer. `VENV=<path>` changes the venv (default `~/.venv-tgbot`). systemd needs lingering (`loginctl enable-linger $USER`) for the services to survive logout. FreeBSD: `sysrc <name>_enable=YES`; the rc scripts set an explicit `PATH` (tmux, pgrep, ps live in `/usr/local/bin`) and `HOME` to the service user's home (`rc.subr` runs services with `su -m`, which keeps root's).
+They refuse to overwrite a unit that belongs to another consumer. `VENV=<path>` changes the venv (default `~/.venv-tgbot`). systemd needs lingering (`loginctl enable-linger $USER`) for the service to survive logout. FreeBSD: `sysrc <name>_enable=YES`; the rc script sets an explicit `PATH` (tmux lives in `/usr/local/bin`) and `HOME` to the service user's home (`rc.subr` runs services with `su -m`, which keeps root's).
 
 A hand-written unit works as well: all the bridge needs is `CLAUDE_TGBOT_CONSUMER_DIR` and its stdout appended to `<consumer>/bot.stdout.log`.
 
 ## Watchdog
 
-`aup_watchdog.py` keeps a long-lived session from wedging. It tails the session's jsonl under `~/.claude/projects/<encoded-consumer-dir>/` and injects `/clear` into the `claude` tmux pane on:
-
-- **usage-policy refusal** — assistant text matches "Usage Policy" / "unable to respond": at once;
-- **context** — the last reply read `MAX_CTX_TOKENS` (300 000) or more, no tool call pending;
-- **idle** — the jsonl has not changed for `IDLE_SEC` (1200 s), no tool call pending, and at least `IDLE_MIN_TURNS` (30) assistant turns since the last clear (so a freshly bootstrapped session waiting for its next message is left alone);
-- **manual** — `SIGUSR1` (`systemctl --user kill -s SIGUSR1 claude-tgbot-<name>-watchdog.service`).
-
-All share one `DEBOUNCE_SEC` (60 s) cooldown. Before each clear it types a notice into the pane and waits `PRE_CLEAR_WARN_SEC` (15 s), so the agent can save its state. After it, if `<consumer>/scrub_prompt.txt` exists, its text is typed into the pane (`send-keys -l`, checked on screen, retried) and submitted: a one-line `/start` brings the session back online. Only transcripts that appear after the watchdog starts count as new sessions: Claude Code writes to finished ones hours later.
-
-The pane: `pane_current_command == claude` and `pane_current_path == CLAUDE_TGBOT_CONSUMER_DIR`; when none matches (FreeBSD reports `node` and no path), any pane with a `claude` process among its descendants. The jsonl dir: the consumer path with `/` and `.` turned into `-`; `CLAUDE_TGBOT_PROJECT_DIR` pins it if Claude Code changes the encoding. `CLAUDE_TGBOT_ESCALATE_CHAT` (unit environment): a chat to tell when no pane is found for 5 minutes. The thresholds are constants at the top of the file. Output: the journal (systemd), `<consumer>/aup_watchdog.log` (FreeBSD).
+A long-lived session wants [claude-watchdog](https://github.com/vjt/claude-watchdog) alongside, to `/clear` it on a refusal, a large context or a long idle: `WATCHDOG_SESSION_DIR=<consumer>`, `WATCHDOG_RESUME_PROMPT_FILE=<consumer>/scrub_prompt.txt` if you keep one (a one-line `/start` brings the session back), optionally `WATCHDOG_NOTIFY_CMD="/path/to/claude-tgbot/bin/tg-send --env <consumer>/.env --chat <admin_id>"`.
 
 ## Manual install, without the plugin
 
@@ -280,7 +264,7 @@ cp /path/to/claude-tgbot/.env.example .env && chmod 600 .env && $EDITOR .env
 printf '{"<your_user_id>": {"role": "admin", "name": "me"}}\n' > users.json   # from the bot's /start answer
 sh /path/to/claude-tgbot/bin/install-consumer.sh       # hooks, skills, settings, watch, .gitignore
 sh /path/to/claude-tgbot/bin/install-memory.sh "$PWD"  # optional memory seed
-bash /path/to/claude-tgbot/bin/install-systemd.sh both
+bash /path/to/claude-tgbot/bin/install-systemd.sh bot
 ```
 
 To try the bridge in the foreground: `CLAUDE_TGBOT_CONSUMER_DIR=/path/to/consumer ~/.venv-tgbot/bin/python -u /path/to/claude-tgbot/bot.py`. Send a test message: `echo hello | /path/to/claude-tgbot/bin/tg-send --env .env --chat <your_user_id>`.
@@ -290,7 +274,6 @@ To try the bridge in the foreground: `CLAUDE_TGBOT_CONSUMER_DIR=/path/to/consume
 - `bot.py`, `usage.py`, `strings.py` — the bridge, the usage report, every user-facing text (en, it).
 - `bin/tg-send` — every outbound send. `bin/*.sh` — installer helpers.
 - `hooks/` — `gate-permission.py`, `permission.py`, `turn.py`.
-- `aup_watchdog.py` — the watchdog.
 - `commands/` — `/tgbot-install`, `/tgbot-update`, `/tgbot-uninstall`.
 - `skills/start`, `skills/close` — the session's bring-up and close rituals. The installer copies them into the consumer's `.claude/skills/`, where they are the consumer's to adapt; the copy in the consumer is the one its sessions run.
 - `rc-templates/` — systemd and rc.d templates, the consumer `settings.json`.

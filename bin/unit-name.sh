@@ -1,7 +1,7 @@
 #!/bin/sh
 # Print the service name of a consumer, so several fit on one host:
-#   systemd: claude-tgbot-<name>   (units <base>.service and <base>-watchdog.service)
-#   freebsd: claude_tgbot_<name>   (rc.d scripts <base> and <base>_watchdog)
+#   systemd: claude-tgbot-<name>   (unit <base>.service)
+#   freebsd: claude_tgbot_<name>   (rc.d script <base>)
 # <name> is $CLAUDE_TGBOT_NAME, else the consumer dir's basename; lowercased, every
 # character but [a-z0-9] turned into the separator.
 #

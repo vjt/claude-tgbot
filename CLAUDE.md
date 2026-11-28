@@ -11,7 +11,6 @@ claude-tgbot/                        ← THIS repo — pure code, also the plugi
 ├── bot.py                           ← PTB Application + stdout event stream (inbound only)
 ├── usage.py                         ← the usage report, loaded only with TELEGRAM_USAGE=1
 ├── strings.py                       ← every user-facing text, en + it, picked by TELEGRAM_LANG
-├── aup_watchdog.py                  ← clear-sidecar: tails the jsonl, kicks the tmux pane
 ├── bin/tg-send                      ← every outbound send: synchronous Bot API call + receipt
 ├── bin/unit-name.sh                 ← service name of a consumer (claude-tgbot-<name>)
 ├── bin/install-{systemd,freebsd,consumer,memory}.sh  ← installer steps, idempotent
@@ -31,7 +30,6 @@ claude-tgbot/                        ← THIS repo — pure code, also the plugi
 ├── users.json, chats.json           ← who reaches the agent, the groups (bridge-written)
 ├── bot.stdout.log, bot.log          ← event stream (watchd tails it), raw log
 ├── inbox/, perm/, busy.json, reacted.json
-├── scrub_prompt.txt                 ← optional: typed into the pane after each /clear
 └── .claude/
     ├── settings.json                ← allow-list + hook wiring
     ├── settings.local.json          ← host-specific rules, the "always" taps
@@ -48,13 +46,13 @@ Events are **one line each**, text fields JSON-encoded so newlines survive: Moni
 
 ## Sending
 
-`bot.py` only receives. Every outbound send — agent, hooks, watchdog — goes through `bin/tg-send`: synchronous Bot API calls, printing `sent id=N` (`edited id=N`, `reacted id=N`) per message that left; no receipt = not sent, non-zero exit. Its flags are the stable API surface: adding one is cheap, renaming one breaks every consumer. Keep its docstring and the README `### Sending` section in sync. Stdlib only: it runs on the system python3. No QUIT: the bridge stops through its service manager.
+`bot.py` only receives. Every outbound send, the agent's and the hooks', goes through `bin/tg-send`: synchronous Bot API calls, printing `sent id=N` (`edited id=N`, `reacted id=N`) per message that left; no receipt = not sent, non-zero exit. Its flags are the stable API surface: adding one is cheap, renaming one breaks every consumer. Keep its docstring and the README `### Sending` section in sync. Stdlib only: it runs on the system python3. No QUIT: the bridge stops through its service manager.
 
 `--html` sends with `parse_mode=HTML`. MarkdownV2 is intentionally not offered — its escaping rules are too brittle to generate reliably.
 
 ## Strings
 
-Every text a person sees — replies, buttons, alerts, permission DMs, the usage report, `setMyCommands` descriptions — comes from `strings.py`: `T = strings.using(lang)`, `T("key", **fields)`. `en` must have every key; `it` only the ones that differ (a missing key falls back to `en`). Adding a language is one more dict in `LANGS`. Log lines, event fields and agent-facing texts (`permissionDecisionReason`, the watchdog's pre-clear notice) stay in English and out of the module. The hooks load it by path (`sys.path` from their resolved location), so it stays stdlib-only.
+Every text a person sees — replies, buttons, alerts, permission DMs, the usage report, `setMyCommands` descriptions — comes from `strings.py`: `T = strings.using(lang)`, `T("key", **fields)`. `en` must have every key; `it` only the ones that differ (a missing key falls back to `en`). Adding a language is one more dict in `LANGS`. Log lines, event fields and agent-facing texts (`permissionDecisionReason`) stay in English and out of the module. The hooks load it by path (`sys.path` from their resolved location), so it stays stdlib-only.
 
 The `it` table is the text a running deploy already shows: change it only on purpose.
 
@@ -77,7 +75,7 @@ Both are read at start and written only by the bridge (atomic rename); the hooks
 
 ## Commands the bridge answers
 
-`/start`, `/stop`, `/status`, `/users`, `/chats`, `/allow` — in `RESERVED_COMMANDS`, never forwarded. With `TELEGRAM_USAGE=1` also the usage command, `T("usage.command")`: `/usage`, `/bolletta` in Italian. All but `/start` answer without the agent, so they work when it is busy or out of tokens, and the agent never changes who reaches it. Every other slash command is a `COMMAND` event: the agent owns the vocabulary. `_post_init` registers ours after the consumer's commands, and drops a usage command an earlier run registered when this one does not offer it.
+`/start`, `/stop`, `/status`, `/users`, `/chats`, `/allow` — in `RESERVED_COMMANDS`, never forwarded. With `TELEGRAM_USAGE=1` also the usage command, `T("usage.command")`: `/usage`, `/bolletta` in Italian. All but `/start` answer without the agent, so they work when it is busy or out of tokens, and the agent never changes who reaches it. Every other slash command is a `COMMAND` event: the agent owns the vocabulary. `/stop`, `/status` and `permission.py` find the agent's pane by exact match only (`pane_current_command == claude`, `pane_current_path` the agent's dir), no fallback: they must never hit another agent. `_post_init` registers ours after the consumer's commands, and drops a usage command an earlier run registered when this one does not offer it.
 
 ## Usage report
 
@@ -95,23 +93,15 @@ A hook is live in every consumer the moment it is saved: edit a copy, test it, t
 
 ## Watchdog
 
-`aup_watchdog.py` injects `/clear` into the session's pane on a usage-policy refusal, `MAX_CTX_TOKENS` (300 000) of context read by the last reply, or `IDLE_SEC` (1200 s) of jsonl silence with no pending tool call and at least `IDLE_MIN_TURNS` (30) turns since the last clear; `SIGUSR1` forces one. One `DEBOUNCE_SEC` (60 s) cooldown for all. Before the clear, a notice and `PRE_CLEAR_WARN_SEC` (15 s) for the agent to save state; after it, `scrub_prompt.txt` typed with `send-keys -l`, verified on screen and retried (a paste-buffer + Enter raced the Ink renderer and lost the text).
-
-Config via the unit's environment: `CLAUDE_TGBOT_CONSUMER_DIR`; `CLAUDE_TGBOT_PROJECT_DIR` (optional, the jsonl dir when Claude Code's path encoding — `/` and `.` → `-` — changes); `CLAUDE_TGBOT_ESCALATE_CHAT` (optional, a chat to tell when no pane is found for `RESOLVE_ALERT_SEC`).
-
-**Pane resolution**, two stages: `pane_current_command == "claude"` and `pane_current_path == CONSUMER_DIR` (Linux, macOS); when none matches, any pane with a `claude` process among its descendants (`pgrep -P` + `ps`; FreeBSD reports `node` and no path). Keep both: the first is cheap and unambiguous, the second the only way on FreeBSD. `/stop`, `/status` and `permission.py` use the exact first stage only: they must never hit another agent.
-
-**Only new transcripts are new sessions.** Claude Code writes to finished transcripts hours later; following the newest mtime once replayed a whole old history into the counters.
-
-The thresholds are file-level constants on purpose: don't add per-consumer env knobs until a second consumer needs different cadence.
+Not here: a long-lived session runs [claude-watchdog](https://github.com/vjt/claude-watchdog) alongside (`WATCHDOG_SESSION_DIR=<consumer>`, `WATCHDOG_RESUME_PROMPT_FILE=<consumer>/scrub_prompt.txt` if it keeps one, `WATCHDOG_NOTIFY_CMD` optional, e.g. `bin/tg-send`).
 
 ## Deployment
 
-Per consumer, a bridge unit and a watchdog unit, named by `bin/unit-name.sh` (`claude-tgbot-<name>.service`, `claude-tgbot-<name>-watchdog.service`; FreeBSD `claude_tgbot_<name>`, `…_watchdog`), rendered from `rc-templates/` by `bin/install-systemd.sh` / `bin/install-freebsd.sh`. Hand-written units work too and are never touched by the scripts: the bridge needs only `CLAUDE_TGBOT_CONSUMER_DIR` and stdout appended to `<consumer>/bot.stdout.log`. Restart after changing `bot.py`, `usage.py` or `strings.py`; the hooks and `tg-send` need no restart.
+Per consumer, a bridge unit, named by `bin/unit-name.sh` (`claude-tgbot-<name>.service`; FreeBSD `claude_tgbot_<name>`), rendered from `rc-templates/` by `bin/install-systemd.sh` / `bin/install-freebsd.sh`. Hand-written units work too and are never touched by the scripts: the bridge needs only `CLAUDE_TGBOT_CONSUMER_DIR` and stdout appended to `<consumer>/bot.stdout.log`. Restart after changing `bot.py`, `usage.py` or `strings.py`; the hooks and `tg-send` need no restart.
 
 Pending updates: the bridge starts with `drop_pending_updates=True`, so what arrived while it was down is **lost**, unless the consumer sets `TELEGRAM_KEEP_PENDING=1` (Telegram keeps updates 24 h). An agent bridging people should set it.
 
-The plugin lives in a versioned directory under Claude Code's plugin cache, so `/plugin update` moves it: `/tgbot-update` re-renders the units (`--render-only`) and re-links the hooks against the new `${CLAUDE_PLUGIN_ROOT}`. Never `git pull` inside the plugin's directory.
+The plugin lives in a versioned directory under Claude Code's plugin cache, so `/plugin update` moves it: `/tgbot-update` re-renders the unit (`--render-only`) and re-links the hooks against the new `${CLAUDE_PLUGIN_ROOT}`. Never `git pull` inside the plugin's directory.
 
 ## What's intentionally absent
 
@@ -136,7 +126,7 @@ See "Event protocol". A multi-line emit would split one logical event across not
 `bin/tg-send` calls the Bot API itself and prints a receipt, so the sender knows whether a message left, and sending works while the bridge is down. A send handed to a running bridge gets no answer back: a message that never left looks like one that did. Don't route sends through `bot.py`.
 
 ### Consumer-owned runtime
-Each bot's identity and auth boundary is consumer-scoped (different consumer → different token → different admins). Co-locating config with the consumer makes ownership unambiguous and lets one checkout serve N consumers via N unit pairs.
+Each bot's identity and auth boundary is consumer-scoped (different consumer → different token → different admins). Co-locating config with the consumer makes ownership unambiguous and lets one checkout serve N consumers via N units.
 
 ### Hooks live in `hooks/`, not `.claude/hooks/`
 They are shipped code, not maintainer-session config. Consumers link `.claude/hooks/<hook>.py → <plugin>/hooks/<hook>.py`: one source of truth, fixes propagate. `.claude/` here is for maintainer sessions only.
