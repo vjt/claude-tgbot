@@ -17,7 +17,8 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   ERROR <stage> <detail>
 
-/bolletta, /stop, /status, /users, /chats and /allow are answered by the bridge itself, never by the agent.
+/stop, /status, /users, /chats and /allow are answered by the bridge itself, never by the agent; so is
+/usage (/bolletta with TELEGRAM_LANG=it) when TELEGRAM_USAGE=1.
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ from telegram.ext import (
 )
 
 import strings
-from bolletta import OK, OUT, Bolletta
+from usage import OK, OUT, Usage
 
 # Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
@@ -64,14 +65,14 @@ ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
 
-# The bot interprets seven commands directly: /start (identity bootstrap),
-# /bolletta (the usage), /stop (interrupt the agent's turn), /status (is it
-# working, what is queued), /users, /chats and /allow (who reaches it): all but
-# /start without the agent, so they work when it is busy or out of tokens, and the
-# agent never gets to change who reaches it. Every other slash-command flows through as a
-# COMMAND event — the agent owns the vocabulary, so adding a new command never
-# requires a bot change.
-RESERVED_COMMANDS = {"start", "bolletta", "stop", "status", "allow", "chats", "users"}
+# The bot interprets six commands directly: /start (identity bootstrap), /stop
+# (interrupt the agent's turn), /status (is it working, what is queued), /users,
+# /chats and /allow (who reaches it), and with TELEGRAM_USAGE=1 a seventh, the usage
+# (see USAGE below): all but /start without the agent, so they work when it is busy
+# or out of tokens, and the agent never gets to change who reaches it. Every other
+# slash-command flows through as a COMMAND event — the agent owns the vocabulary, so
+# adding a new command never requires a bot change.
+RESERVED_COMMANDS = {"start", "stop", "status", "allow", "chats", "users"}
 # hooks/turn.py writes this while the agent works on a Telegram request: the
 # bridge shows 'typing…' in the chats it lists, for at most BUSY_MAX seconds.
 BUSY_FILE = CONSUMER_DIR / "busy.json"
@@ -108,7 +109,12 @@ TOKEN = ENV.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or
 # The language of every text the bridge writes (strings.py): en (default) or it.
 T = strings.using(ENV.get("TELEGRAM_LANG") or os.environ.get("TELEGRAM_LANG"))
 
-BOLLETTA = Bolletta({**os.environ, **ENV})
+# The Claude plan usage (usage.py), opt-in with TELEGRAM_USAGE=1: it reads Claude Code's OAuth token and
+# calls an undocumented endpoint. Off: no command, nothing reserved, no budget warning, nothing loaded.
+USAGE = Usage({**os.environ, **ENV}) if (ENV.get("TELEGRAM_USAGE") or os.environ.get("TELEGRAM_USAGE")) == "1" else None
+USAGE_CMD = T("usage.command")  # /usage, /bolletta in Italian
+if USAGE:
+    RESERVED_COMMANDS.add(USAGE_CMD)
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
 AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
 
@@ -312,9 +318,9 @@ async def _ask_access(bot, u) -> None:
     log("*", f"ACCESS asked user_id={u.id} name={u.full_name!r}")
 
 
-async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/bolletta — the usage, answered here: no agent, no tokens. In a group only when addressed
-    (/bolletta@thisbot): every bot there shares the same account and would answer the same thing."""
+async def on_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/usage — the usage, answered here: no agent, no tokens. In a group only when addressed
+    (/usage@thisbot): every bot there shares the same account and would answer the same thing."""
     ok, _ = _authorize(update)
     if not ok:
         await _deny(update, "COMMAND")
@@ -324,10 +330,10 @@ async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if update.effective_chat.type != "private" and "@" not in (m.text or "").split(" ", 1)[0]:
         return
-    text = BOLLETTA.report(await asyncio.to_thread(BOLLETTA.fetch))
+    text = USAGE.report(await asyncio.to_thread(USAGE.fetch))
     await m.reply_text(text)
-    log("<", f"COMMAND /bolletta chat={update.effective_chat.id} {_tail(update)}")
-    log(">", f"BOLLETTA chat={update.effective_chat.id} {text!r}")
+    log("<", f"COMMAND /{USAGE_CMD} chat={update.effective_chat.id} {_tail(update)}")
+    log(">", f"USAGE chat={update.effective_chat.id} {text!r}")
 
 
 def _agent_pane() -> str | None:
@@ -417,8 +423,8 @@ def _status_text(admin: bool) -> str:
 
 
 async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/status — is the agent working, how many messages wait; and, when the tokens are gone, until
-    when. Answered here, so it answers when the agent cannot."""
+    """/status — is the agent working, how many messages wait; and, with the usage on and the tokens
+    gone, until when. Answered here, so it answers when the agent cannot."""
     ok, _ = _authorize(update)
     if not ok:
         await _deny(update, "COMMAND")
@@ -428,9 +434,9 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     admin = _role_of(update.effective_user.id) == "admin"
     text = await asyncio.to_thread(_status_text, admin)
-    data = await asyncio.to_thread(BOLLETTA.fetch)
+    data = await asyncio.to_thread(USAGE.fetch) if USAGE else ""
     if not isinstance(data, str):
-        level, warn = BOLLETTA.status(data)
+        level, warn = USAGE.status(data)
         if level == OUT or (admin and level != OK):
             text += "\n" + warn
     await m.reply_text(text)
@@ -587,26 +593,26 @@ async def _typing_loop(app: Application) -> None:
 
 
 async def _after_event(update: Update) -> None:
-    """An event is out to the agent: note it for /status, then, for a request from an admin in a private
-    chat, say first if the budget is at risk, over, or gone (rules in bolletta.py). Runs after the
-    emit, so the agent is never kept waiting."""
+    """An event is out to the agent: note it for /status, then, with the usage on, for a request from an
+    admin in a private chat, say first if the budget is at risk, over, or gone (rules in usage.py). Runs
+    after the emit, so the agent is never kept waiting."""
     u, c, m = update.effective_user, update.effective_chat, update.effective_message
     if c and m:
         EMITTED.append(f"{c.id}:{m.message_id}")
-    if not u or not c or not m or c.type != "private" or _role_of(u.id) != "admin":
+    if not USAGE or not u or not c or not m or c.type != "private" or _role_of(u.id) != "admin":
         return
     try:
-        data = await asyncio.to_thread(BOLLETTA.fetch)
+        data = await asyncio.to_thread(USAGE.fetch)
         if isinstance(data, str):
-            log("*", f"bolletta fetch failed: {data}")
+            log("*", f"usage fetch failed: {data}")
             return
-        level, text = BOLLETTA.status(data)
-        if not BOLLETTA.should_warn(c.id, level):
+        level, text = USAGE.status(data)
+        if not USAGE.should_warn(c.id, level):
             return
         await m.reply_text(text)
         log(">", f"BUDGET chat={c.id} level={level} {text!r}")
     except Exception as e:
-        log("*", f"bolletta warn failed: {e!r}")
+        log("*", f"usage warn failed: {e!r}")
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -848,10 +854,12 @@ async def _post_init(app: Application) -> None:
     # registered (kept as it is).
     try:
         cmds = list(await app.bot.get_my_commands())
-        ours = [BotCommand("bolletta", T("cmd.usage"))] + [
+        ours = ([BotCommand(USAGE_CMD, T("cmd.usage"))] if USAGE else []) + [
             BotCommand(c, T(f"cmd.{c}")) for c in ("stop", "status", "users", "chats", "allow")]
         mine = {c.command for c in ours}
-        want = [c for c in cmds if c.command not in mine] + ours
+        # the usage command an earlier run registered, in any language, when this one does not
+        stale = {(strings.text(lang, "usage.command"), strings.text(lang, "cmd.usage")) for lang in strings.LANGS}
+        want = [c for c in cmds if c.command not in mine and (c.command, c.description) not in stale] + ours
         if [(c.command, c.description) for c in want] != [(c.command, c.description) for c in cmds]:
             await app.bot.set_my_commands(want)
     except Exception as e:
@@ -893,7 +901,8 @@ def main() -> int:
     app = builder.build()
 
     app.add_handler(CommandHandler("start", on_start))
-    app.add_handler(CommandHandler("bolletta", on_bolletta))
+    if USAGE:
+        app.add_handler(CommandHandler(USAGE_CMD, on_usage))
     app.add_handler(CommandHandler("stop", on_stop))
     app.add_handler(CommandHandler("status", on_status))
     app.add_handler(CommandHandler("allow", on_allow))

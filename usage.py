@@ -1,11 +1,13 @@
-"""bolletta — the Claude subscription usage, for /bolletta and for the budget warning.
+"""usage — the Claude subscription usage, for /usage (/bolletta in Italian) and for the budget warning.
 
-The bridge answers /bolletta itself, without the agent: it costs no tokens and still works when the
-tokens are gone, which is exactly when it is needed. The same numbers drive a warning the bridge
-sends an admin, in a private chat, when a request arrives and the budget is at risk or over.
+Opt-in: the bridge loads it only with TELEGRAM_USAGE=1 in the consumer .env. It then answers the
+command itself, without the agent: it costs no tokens and still works when the tokens are gone, which
+is exactly when it is needed. The same numbers drive a warning the bridge sends an admin, in a
+private chat, when a request arrives and the budget is at risk or over.
 
-Source: the endpoint Claude Code's own /usage calls. Undocumented, so the parse is defensive. The
-OAuth token is Claude Code's, re-read from disk on every fetch and NEVER refreshed here: a refresh
+Source: the endpoint Claude Code's own /usage calls. Undocumented, so the parse is defensive and it
+may break without notice. It reads Claude Code's OAuth token (TELEGRAM_USAGE_CREDS, default
+~/.claude/.credentials.json), re-read from disk on every fetch and NEVER refreshed here: a refresh
 from this side would rotate it under the live session.
 
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
@@ -34,7 +36,7 @@ REPEAT = 3600  # the same warning again in the same chat after this long
 OK, RISK, OVER, OUT = 0, 1, 2, 3
 
 
-class Bolletta:
+class Usage:
     def __init__(self, env: dict[str, str]):
         self.creds = os.path.expanduser(env.get("TELEGRAM_USAGE_CREDS") or "~/.claude/.credentials.json")
         self.t = strings.using(env.get("TELEGRAM_LANG"))
@@ -115,7 +117,7 @@ class Bolletta:
         return level, head + " · ".join(parts)
 
     def report(self, data: dict | str, now: float | None = None) -> str:
-        """The /bolletta answer."""
+        """The answer to the usage command."""
         if isinstance(data, str):
             return self.t("usage.error", err=data)
         now = time.time() if now is None else now
