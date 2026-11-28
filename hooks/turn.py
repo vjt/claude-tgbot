@@ -5,7 +5,9 @@ UserPromptSubmit: every bridge event in the prompt (`MSG|VOICE|PHOTO|DOCUMENT|CO
 a 👀 reaction, so the sender knows the agent has it, and its chat goes into <consumer>/busy.json: the
 bridge shows 'typing…' there while that file exists (at most 30 min, in case a turn dies).
 Stop: the events that reached the agent mid-turn (they are in the transcript, never in a prompt) get
-their 👀 now, and busy.json goes.
+their 👀 now, and busy.json goes. After a /clear from Telegram (the bridge leaves clear.json), the first
+Stop of the new session (the resume turn) tells the chat that asked that the agent is ready.
+Both events write the session id to <consumer>/session.json, for the bridge's /clear.
 --seen <consumer>: the same as UserPromptSubmit for the lines on stdin. claude-watchd runs it as a
 watch's "seen" command when it hands lines to the agent mid-turn, so the 👀 lands then, not at Stop:
     {"name": "tg", "command": "tail -F …", "seen": ["python3", "/path/to/claude-tgbot/hooks/turn.py", "--seen", "/path/to/consumer"]}
@@ -26,6 +28,7 @@ from pathlib import Path
 EVENT = re.compile(r"(?:^|\] |\\n|>)(?:MSG|VOICE|PHOTO|DOCUMENT|COMMAND) (-?\d+) (\d+) ", re.M)
 TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
 KEEP = 500  # reacted messages remembered, so none gets a second call
+CLEAR_MAX = 3600  # a /clear not done within this is not announced
 
 
 def main() -> None:
@@ -38,6 +41,11 @@ def main() -> None:
         consumer = Path(sys.argv[1]).expanduser().resolve()
         hook = json.load(sys.stdin)
     busy = consumer / "busy.json"
+    sid = hook.get("session_id")
+    if sid:  # the bridge's /clear reads it, to know the session it is clearing
+        (consumer / "session.json").write_text(json.dumps({"id": sid}))
+    if hook.get("hook_event_name") == "Stop":
+        cleared(consumer, sid)
     if hook.get("hook_event_name") == "UserPromptSubmit":
         found = EVENT.findall(hook.get("prompt") or "")
         if not found:
@@ -58,6 +66,23 @@ def main() -> None:
     subprocess.Popen([sys.executable, __file__, "--react", str(consumer), json.dumps(new)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
+
+
+def cleared(consumer: Path, sid: str | None) -> None:
+    """The first turn of a session other than the one /clear was asked from has ended: that is the
+    resume, so tell the chat that asked. Stale after CLEAR_MAX (the watchdog gave up, or never cleared)."""
+    f = consumer / "clear.json"
+    c = _read(f)
+    if not c or not sid or sid == c.get("session"):
+        return
+    f.unlink(missing_ok=True)
+    if time.time() - c.get("since", 0) > CLEAR_MAX:
+        return
+    p = subprocess.Popen([sys.executable, str(TG_SEND), "--env", str(consumer / ".env"), "--chat", str(c["chat"]),
+                          "--reply-to", str(c["msg"])], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, text=True)
+    p.stdin.write(c.get("text") or "🧹 ✅")
+    p.stdin.close()
 
 
 def react_now(consumer: Path, ids: list[str]) -> None:

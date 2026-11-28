@@ -85,6 +85,9 @@ BUSY_MAX = 1800
 # hooks/turn.py lists there the messages the agent has seen; /status counts the
 # ones sent to the agent and not in it yet.
 REACTED_FILE = CONSUMER_DIR / "reacted.json"
+# hooks/turn.py writes the agent's session id here; /clear leaves clear.json for it to answer
+SESSION_FILE = CONSUMER_DIR / "session.json"
+CLEAR_FILE = CONSUMER_DIR / "clear.json"
 EMITTED: deque[str] = deque(maxlen=200)  # "chat:msg" of every event sent to the agent
 # Claude Code's spinner line while it works: "✻ Elucidating… (14s · ↓ 804 tokens)".
 SPINNER = re.compile(r"^\s*\S\s+(.+?…)\s+\(([^·)]+)", re.M)
@@ -433,9 +436,10 @@ async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     log(">", f"STOP chat={update.effective_chat.id} {text!r}")
 
 
-def _clear_agent() -> str:
+def _clear_agent(chat: int, msg: int) -> str:
     """Run TELEGRAM_CLEAR_CMD. The watchdog does the rest: it warns the agent, waits for the turn to end,
-    then types /clear and the resume prompt."""
+    then types /clear and the resume prompt. clear.json asks hooks/turn.py to say so here when the
+    first turn of a new session (the resume) ends: the session it was asked from is in session.json."""
     try:
         r = subprocess.run(shlex.split(CLEAR_CMD), capture_output=True, text=True, timeout=10)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -443,6 +447,12 @@ def _clear_agent() -> str:
     if r.returncode:
         err = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
         return T("clear.failed", err=err[:200])
+    try:
+        session = json.loads(SESSION_FILE.read_text()).get("id")
+    except (OSError, ValueError):
+        session = None
+    CLEAR_FILE.write_text(json.dumps({"since": time.time(), "chat": chat, "msg": msg, "session": session,
+                                      "text": T("clear.ready")}))
     return T("clear.done")
 
 
@@ -457,7 +467,8 @@ async def on_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not m:
         return
     admin = _role_of(update.effective_user.id) == "admin"
-    text = await asyncio.to_thread(_clear_agent) if admin else T("clear.forbidden")
+    text = (await asyncio.to_thread(_clear_agent, update.effective_chat.id, m.message_id) if admin
+            else T("clear.forbidden"))
     await m.reply_text(text)
     log("<", f"COMMAND /clear chat={update.effective_chat.id} {_tail(update)}")
     log(">", f"CLEAR chat={update.effective_chat.id} {text!r}")

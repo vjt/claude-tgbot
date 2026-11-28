@@ -30,6 +30,7 @@ EN = {
     "stop.done": "⏹ stopped",
     "stop.forbidden": "⏹ you cannot stop it",
     "clear.done": "🧹 clear asked: the watchdog warns the agent, waits for its turn to end, then clears it",
+    "clear.ready": "🧹 ✅ clear done: the agent has resumed, ready for the next thing",
     "clear.failed": "🧹 cannot ask for the clear ({err})",
     "clear.forbidden": "🧹 only an admin can clear the agent",
     # /model (TELEGRAM_MODELS)
@@ -126,6 +127,7 @@ IT = {
     "stop.done": "⏹ fermato",
     "stop.forbidden": "⏹ non puoi fermarlo",
     "clear.done": "🧹 clear chiesto: il watchdog avvisa l'agente, aspetta la fine del turno, poi pulisce",
+    "clear.ready": "🧹 ✅ clear fatto: l'agente è ripartito, pronto per la prossima",
     "clear.failed": "🧹 non riesco a chiedere il clear ({err})",
     "clear.forbidden": "🧹 solo un admin può pulire l'agente",
     "model.head": "🧠 modello dell'ultima risposta: {current}\nscegline uno, o /model <nome>",
