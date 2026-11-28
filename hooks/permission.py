@@ -2,8 +2,8 @@
 """permission.py — Claude Code PermissionRequest hook: the permission dialog also goes to Telegram.
 
 When Claude Code is about to ask for a permission, every admin of the consumer gets a DM from the
-agent's bot with the request and buttons: ✅ sì (this once), ✅ sempre (also store a rule, shown in the
-message, in .claude/settings.local.json), ❌ no. The rule is narrower than the one Claude Code suggests (a
+agent's bot with the request and buttons: ✅ yes (this once), ✅ always (also store a rule, shown in the
+message, in .claude/settings.local.json), ❌ no (labels in strings.py, TELEGRAM_LANG). The rule is narrower than the one Claude Code suggests (a
 prefix, `git push:*`): built like gate-permission.py's hints, program and subcommand for a harmless
 command (`git log *`), the exact command where a `*` is a blank cheque (rm, curl, ssh, sed, systemctl…),
 the exact file, the exact domain. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
@@ -15,7 +15,7 @@ seconds (consumer .env, default 300), no admin, or no DM sent: the hook says not
 
 Wire it in the agent's .claude/settings.json; the timeout must outlast the wait:
     "PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600,
-        "command": "python3 ~/code/claude-tgbot/hooks/permission.py /path/to/consumer"}]}]
+        "command": "python3 /path/to/claude-tgbot/hooks/permission.py /path/to/consumer"}]}]
 """
 import importlib.util
 import json
@@ -27,7 +27,11 @@ import sys
 import time
 from pathlib import Path
 
-TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import strings  # noqa: E402
+
+TG_SEND = ROOT / "bin" / "tg-send"
 POLL = 1.0
 SHOW = 1500  # characters of a command or an input shown in the DM
 DIALOG = re.compile(r"Do you want to .*\?")  # Claude Code's permission dialog, at the bottom of the pane
@@ -38,11 +42,11 @@ def main() -> None:
     consumer = Path(sys.argv[1]).expanduser().resolve()
     hook = json.load(sys.stdin)
     rules = always(hook)
-    choice, by = ask(consumer, hook, [_rule(r) for r in rules], watch_pane=True, timeout_note="si decide nel pane")
+    choice, by = ask(consumer, hook, [_rule(r) for r in rules], watch_pane=True, timeout_note="perm.note_pane")
     if choice is None:
         return  # no decision: the pane decides
     if choice == "n":
-        decision = {"behavior": "deny", "message": f"{by} ha detto no su Telegram"}
+        decision = {"behavior": "deny", "message": texts(consumer)("perm.said_no", by=by)}
     else:
         decision = {"behavior": "allow"}
         if choice == "a" and rules:
@@ -59,11 +63,18 @@ def _admins(users: Path) -> list[str]:
         return []
 
 
+def texts(consumer: Path):
+    """strings.py in the consumer's language: TELEGRAM_LANG in its .env, else in the environment."""
+    return strings.using(_env(consumer / ".env").get("TELEGRAM_LANG") or os.environ.get("TELEGRAM_LANG"))
+
+
 def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_note: str) -> tuple[str | None, str]:
     """DM every admin the request with the buttons and wait for a tap: ("y" | "a" | "n", who) or (None, why)
-    with why "nodm" (no admin, or nothing left), "pane" (decided in the pane) or "timeout". Shared with
-    gate-permission.py, which has no dialog to watch: watch_pane=False."""
+    with why "nodm" (no admin, or nothing left), "pane" (decided in the pane) or "timeout". timeout_note is
+    the strings.py key of what a timeout means. Shared with gate-permission.py, which has no dialog to
+    watch: watch_pane=False."""
     env = _env(consumer / ".env")
+    t = texts(consumer)
     admins = _admins(consumer / "users.json")
     if not admins:
         return None, "nodm"
@@ -72,11 +83,11 @@ def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_
     perm.mkdir(mode=0o700, exist_ok=True)
     pending, answer = perm / f"{pid}.json", perm / f"{pid}.answer"
     pending.write_text(json.dumps({"tool": hook.get("tool_name"), "at": time.time()}))
-    text = describe(hook, shown)
-    row = [{"text": "✅ sì", "callback_data": f"perm:{pid}:y"}]
+    text = describe(hook, shown, t)
+    row = [{"text": t("perm.y"), "callback_data": f"perm:{pid}:y"}]
     if shown:
-        row.append({"text": "✅ sempre", "callback_data": f"perm:{pid}:a"})
-    row.append({"text": "❌ no", "callback_data": f"perm:{pid}:n"})
+        row.append({"text": t("perm.a"), "callback_data": f"perm:{pid}:a"})
+    row.append({"text": t("perm.n"), "callback_data": f"perm:{pid}:n"})
     sent = {a: m for a in admins if (m := _send(consumer, a, text, "--keyboard", json.dumps([row])))}
     deadline = time.time() + float(env.get("TELEGRAM_PERM_WAIT") or 300)
     pane = _pane(Path(os.environ.get("CLAUDE_PROJECT_DIR") or hook.get("cwd") or ".")) if watch_pane else None
@@ -91,14 +102,14 @@ def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_
         return None, "nodm"
     if not answer.exists():
         why = "pane" if gone >= GONE else "timeout"
-        note = "🖥 deciso nel pane" if why == "pane" else f"⌛ nessuna risposta: {timeout_note}"
+        note = t("perm.pane_decided") if why == "pane" else t("perm.no_answer", note=t(timeout_note))
         for a, m in sent.items():
             _send(consumer, a, f"{text}\n\n→ {note}", "--edit", m)
         return None, why
     got = json.loads(answer.read_text())
     answer.unlink()
     choice, by = got.get("choice"), got.get("by") or "?"
-    label = {"y": "✅ sì", "a": "✅ sempre", "n": "❌ no"}.get(choice, "?")
+    label = t(f"perm.{choice}") if choice in ("y", "a", "n") else "?"
     for a, m in sent.items():
         if a != str(got.get("chat")):  # the bridge already marked the copy that was tapped
             _send(consumer, a, f"{text}\n\n→ {label} ({by})", "--edit", m)
@@ -106,7 +117,7 @@ def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_
 
 
 def always(hook: dict) -> list[dict]:
-    """The rules 'sempre' stores, as Claude Code's {toolName, ruleContent}. Claude Code's own suggestions only
+    """The rules 'always' stores, as Claude Code's {toolName, ruleContent}. Claude Code's own suggestions only
     for a tool this does not know (MCP, Skill…)."""
     tool = hook.get("tool_name") or ""
     inp = hook.get("tool_input") or {}
@@ -137,8 +148,8 @@ def _gate():
     return mod
 
 
-def describe(hook: dict, shown: list[str]) -> str:
-    """The DM: who asks, what, and what 'sempre' would store."""
+def describe(hook: dict, shown: list[str], t) -> str:
+    """The DM: who asks, what, and what 'always' would store."""
     agent = Path(os.environ.get("CLAUDE_PROJECT_DIR") or hook.get("cwd") or ".").resolve().name
     tool = hook.get("tool_name") or "?"
     inp = hook.get("tool_input") or {}
@@ -150,9 +161,9 @@ def describe(hook: dict, shown: list[str]) -> str:
         what = inp["url"]
     else:
         what = _cut(json.dumps(inp, ensure_ascii=False))
-    lines = [f"🔐 {agent} chiede il permesso: {tool}", what]
+    lines = [t("perm.asks", agent=agent, tool=tool), what]
     if shown:
-        lines.append("sempre = " + _cut(" + ".join(shown), 600))
+        lines.append(t("perm.always_is", rules=_cut(" + ".join(shown), 600)))
     return "\n".join(lines)
 
 

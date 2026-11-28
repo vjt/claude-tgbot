@@ -5,9 +5,9 @@ Fires on every tool (matcher `*` wired in the consuming project's
 `.claude/settings.json`). Allow-list is the union of `permissions.allow` from
 that project's `.claude/settings.json` (generic rules) and
 `.claude/settings.local.json` (host-specific paths + WebFetch domains). No
-match → every admin gets the request as a DM with buttons ✅ sì / ✅ sempre /
+match → every admin gets the request as a DM with buttons ✅ yes / ✅ always /
 ❌ no (permission.py's ask(), the bridge takes the tap), and the hook waits
-for it: sì allows this call, sempre also appends the narrowest rule (shown in
+for it: yes allows this call, always also appends the narrowest rule (shown in
 the DM) to .claude/settings.local.json, no denies. No tap within
 TELEGRAM_PERM_WAIT seconds: denied, the DM says so. No admin or no DM sent:
 "ask", Claude Code's own prompt in the pane.
@@ -66,7 +66,7 @@ def load_allow():
 
 
 def store(rules):
-    """Append rules to the project's settings.local.json: the 'sempre' of a tap."""
+    """Append rules to the project's settings.local.json: the 'always' of a tap."""
     path = HERE / "settings.local.json"
     try:
         cfg = json.loads(path.read_text())
@@ -265,7 +265,7 @@ def _simple(seg):
             core[0] in ("export", "local", "readonly") and all(ASSIGN.match(w) or w.isidentifier() for w in core[1:])):
         return ("", targets, full) if targets else None
     if all(SAFE_ENV.match(w) for w in cmd[:len(cmd) - len(core)]):
-        cmd = core  # TZ=Europe/Rome date is `date` for the rules
+        cmd = core  # TZ=UTC date is `date` for the rules
     text = " ".join(cmd)
     return (text.lstrip("(").rstrip(")") if text.startswith("(") else text), targets, full
 
@@ -346,7 +346,7 @@ def bash_hint(simple):
 
 
 def hints(tool, tool_input, missing=(), cwd=None):
-    """The rules a 'sempre' stores: the narrowest that let this call through."""
+    """The rules an 'always' stores: the narrowest that let this call through."""
     if tool == "WebFetch":
         h = urlparse(tool_input.get("url", "")).hostname
         return [f"WebFetch(domain:{h})"] if h else []
@@ -389,7 +389,7 @@ def main():
         return
 
     rules = hints(tool, tool_input, missing, data.get("cwd"))
-    choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="negato, va richiesto")
+    choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="perm.note_denied")
     if choice in ("y", "a"):
         if choice == "a":
             store(rules)
