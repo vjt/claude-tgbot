@@ -12,6 +12,12 @@ from this side would rotate it under the live session.
 
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
 ~/.claude/usage.py) when that file exists, else a straight line from 0% to 100% over the week.
+
+Tokens are not the only reason the agent stays silent: Anthropic itself can be down. service() reads
+the public status page (status.anthropic.com, no token) for the components the agent needs
+(TELEGRAM_STATUS_COMPONENTS, comma-separated; default the API and Claude Code). A major outage counts
+as tokens gone (the agent cannot answer), a partial one or maintenance as a risk; a slowdown only
+shows in /status.
 """
 from __future__ import annotations
 
@@ -27,6 +33,8 @@ from zoneinfo import ZoneInfo
 import strings
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+STATUS_URL = "https://status.anthropic.com/api/v2/summary.json"
+COMPONENTS = "Claude API (api.anthropic.com),Claude Code"
 WEEK = 7 * 86400
 CACHE_TTL = 120  # seconds: one fetch serves a burst of messages
 RISK_MARGIN = 5  # weekly within this many points of the line = at risk
@@ -34,6 +42,8 @@ SESSION_RISK = 80  # 5h window at or above this percent = at risk
 REPEAT = 3600  # the same warning again in the same chat after this long
 
 OK, RISK, OVER, OUT = 0, 1, 2, 3
+# statuspage component status -> level; any other status but "operational" counts as RISK.
+SERVICE = {"degraded_performance": OK, "under_maintenance": RISK, "partial_outage": RISK, "major_outage": OUT}
 
 
 class Usage:
@@ -44,6 +54,8 @@ class Usage:
         self.tz: tzinfo | None = ZoneInfo(tz) if tz else None
         self.ceiling = _load_ceiling(os.path.expanduser(env.get("TELEGRAM_BUDGET_PY") or "~/.claude/usage.py"))
         self._cache: tuple[float, dict | str] = (0.0, "")
+        self.components = {c.strip() for c in (env.get("TELEGRAM_STATUS_COMPONENTS") or COMPONENTS).split(",") if c.strip()}
+        self._status_cache: tuple[float, list | None] = (0.0, None)
         self._warned: dict[int, tuple[int, float]] = {}  # chat_id -> (level, when)
 
     # ---- data ------------------------------------------------------------
@@ -73,6 +85,34 @@ class Usage:
             return self.t("usage.bad_answer")
         self._cache = (time.time(), data)
         return data
+
+    def service(self) -> list[tuple[str, str]] | str:
+        """(component, status) of the watched Anthropic components that are not operational, or an
+        error string. Blocking: call it from a thread."""
+        at, down = self._status_cache
+        if down is not None and time.time() - at < CACHE_TTL:
+            return down
+        # urllib's default User-Agent gets a 403 from the status page
+        req = urllib.request.Request(STATUS_URL, headers={"User-Agent": "claude-tgbot"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                comps = json.load(r)["components"]
+            down = [(c["name"], c["status"]) for c in comps if isinstance(c, dict)
+                    and c.get("name") in self.components and c.get("status") not in (None, "operational")]
+        except urllib.error.HTTPError as e:
+            return f"HTTP {e.code}"
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return self.t("usage.fetch_error", err=type(e).__name__)
+        self._status_cache = (time.time(), down)
+        return down
+
+    def service_status(self, down: list[tuple[str, str]]) -> tuple[int, str]:
+        """(level, one line) for the components service() found; ("", OK) when all are up. A slowdown
+        has a line but level OK: /status shows it, a request is not warned for it."""
+        if not down:
+            return OK, ""
+        what = ", ".join(f"{name} {self.t('usage.svc.' + st) if st in SERVICE else st}" for name, st in down)
+        return max(SERVICE.get(st, RISK) for _, st in down), self.t("usage.service", what=what)
 
     def limits(self, data: dict) -> list[tuple[str, float, float | None, str]]:
         """(kind, percent, reset epoch or None, label) for every limit the answer carries."""

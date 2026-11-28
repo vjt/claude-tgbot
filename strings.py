@@ -116,6 +116,11 @@ EN = {
     "usage.span_days": "{d}d {h}h",
     "usage.reset": "reset {day} {at} (in {span})",
     "usage.days": "Mon Tue Wed Thu Fri Sat Sun",
+    "usage.service": "⚠️ Anthropic: {what}",
+    "usage.svc.degraded_performance": "slow",
+    "usage.svc.partial_outage": "partial outage",
+    "usage.svc.major_outage": "down",
+    "usage.svc.under_maintenance": "under maintenance",
 }
 
 IT = {
@@ -198,6 +203,10 @@ IT = {
     "usage.span_days": "{d}g {h}h",
     "usage.reset": "reset {day} {at} (tra {span})",
     "usage.days": "lun mar mer gio ven sab dom",
+    "usage.svc.degraded_performance": "rallentato",
+    "usage.svc.partial_outage": "interruzione parziale",
+    "usage.svc.major_outage": "giù",
+    "usage.svc.under_maintenance": "in manutenzione",
 }
 
 LANGS = {"en": EN, "it": IT}

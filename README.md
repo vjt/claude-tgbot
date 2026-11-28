@@ -72,6 +72,7 @@ Every key the code reads is in [`.env.example`](.env.example), one line each. Th
 | `TELEGRAM_PERM_WAIT` | `300` | seconds a permission DM waits for a tap |
 | `TELEGRAM_BOT_API_URL` | cloud | a local Bot API server (see "File uploads") |
 | `TELEGRAM_USAGE` | off | `1` turns on the usage report (see below: it reads Claude Code's OAuth token) |
+| `TELEGRAM_STATUS_COMPONENTS` | the API, Claude Code | with the usage report on, the status page components whose trouble `/status` and the warning report (see below) |
 
 Users and groups are never in `.env`: a leftover `TELEGRAM_*_IDS` key there is ignored, with an `ERROR config` event.
 
@@ -97,7 +98,7 @@ The agent never sees these: they cost no tokens, work when the agent is busy or 
 | `/stop` | admin, publisher | Esc to the agent's tmux pane (the `claude` in `TELEGRAM_AGENT_DIR`, exact match), only while it shows "esc to interrupt": an Esc to an idle prompt is not harmless, two open the rewind menu |
 | `/clear` | admin | only with `TELEGRAM_CLEAR_CMD`: runs it, so the watchdog warns the agent, waits for the turn to end and types `/clear` and the resume prompt |
 | `/model` | admin | only with `TELEGRAM_MODELS`: the model of the agent's last reply (from its newest transcript) and a button per model; `/model <name>` or a tap types `/model <name>` into the agent's pane, only with no turn running and the input box empty, and answers with Claude Code's own line ("Set model to …"). Claude Code also saves it as the default for that user's new sessions |
-| `/status` | anyone allowed | working (for how long, from Claude Code's spinner; its text, the current task, to admins only) or idle; how full its context is (the tokens its last reply read, from its newest transcript, over `TELEGRAM_CTX_WINDOW`), with a dot by tokens, not by share of the window: 🟡 from 200k, 🟠 from 350k, 🔴 from 500k; how many messages sent to the agent have no 👀 yet (with `turn.py`); with the usage report on, the budget warning (to everyone once the tokens are gone, to admins at any level) |
+| `/status` | anyone allowed | working (for how long, from Claude Code's spinner; its text, the current task, to admins only) or idle; how full its context is (the tokens its last reply read, from its newest transcript, over `TELEGRAM_CTX_WINDOW`), with a dot by tokens, not by share of the window: 🟡 from 200k, 🟠 from 350k, 🔴 from 500k; how many messages sent to the agent have no 👀 yet (with `turn.py`); with the usage report on, the budget warning (to everyone once the tokens are gone, to admins at any level) and the components of Anthropic's status page the agent needs that are not operational |
 | `/users` | admin, private | who reaches the agent, with buttons |
 | `/chats` | admin, private | the groups, with a ❌ button each |
 | `/allow@<bot>` | admin, in the group | listen in this group |
@@ -118,6 +119,8 @@ On, the bridge answers `/usage` (`/bolletta` in Italian) with the subscription u
 Over or at risk, the week line adds when the tokens run out at the pace of the week so far (percent used over time since the week began), and how long they stay gone until the reset, if that comes first. The `/usage` answer shows the verdict alone under its numbers; `/status` and the warning carry the numbers too.
 
 The budget line is `ceiling(reset_ts, now_ts)` from the Python file `TELEGRAM_BUDGET_PY` (default `~/.claude/usage.py`, loaded only with the report on), or a straight line from 0% to 100% over the week when that file is missing. A warning repeats in the same chat once an hour while the level holds, at once when it gets worse, and on every request once the tokens are gone. Publishers and viewers never get it. Usage is fetched at most every 2 minutes.
+
+Anthropic's own status counts too: the report on, the bridge also reads the public status page (`status.anthropic.com/api/v2/summary.json`, no token, at most every 2 minutes) for the components the agent needs, `TELEGRAM_STATUS_COMPONENTS` (comma-separated names as the page shows them; default `Claude API (api.anthropic.com),Claude Code`). A major outage warns like tokens gone (on every request), a partial outage or maintenance like a risk; a slowdown only shows in `/status`, which lists every one of those components that is not operational.
 
 ## Agent contract
 

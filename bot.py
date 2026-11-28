@@ -678,8 +678,9 @@ def _status_text(admin: bool) -> str:
 
 
 async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/status — is the agent working, how many messages wait; and, with the usage on and the tokens
-    gone, until when. Answered here, so it answers when the agent cannot."""
+    """/status — is the agent working, how many messages wait; and, with the usage on, the tokens gone
+    (until when) and Anthropic's components the agent needs not operational. Answered here, so it
+    answers when the agent cannot."""
     ok, _ = _authorize(update)
     if not ok:
         await _deny(update, "COMMAND")
@@ -694,6 +695,9 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         level, warn = USAGE.status(data)
         if level == OUT or (admin and level != OK):
             text += "\n" + warn
+    down = await asyncio.to_thread(USAGE.service) if USAGE else ""
+    if down and not isinstance(down, str):
+        text += "\n" + USAGE.service_status(down)[1]
     await m.reply_text(text)
     log("<", f"COMMAND /status chat={update.effective_chat.id} {_tail(update)}")
     log(">", f"STATUS chat={update.effective_chat.id} {text!r}")
@@ -849,21 +853,32 @@ async def _typing_loop(app: Application) -> None:
 
 async def _after_event(update: Update) -> None:
     """An event is out to the agent: note it for /status, then, with the usage on, for a request from an
-    admin in a private chat, say first if the budget is at risk, over, or gone (rules in usage.py). Runs
-    after the emit, so the agent is never kept waiting."""
+    admin in a private chat, say first if the budget is at risk, over, or gone, or Anthropic is in
+    trouble (rules in usage.py). Runs after the emit, so the agent is never kept waiting."""
     u, c, m = update.effective_user, update.effective_chat, update.effective_message
     if c and m:
         EMITTED.append(f"{c.id}:{m.message_id}")
     if not USAGE or not u or not c or not m or c.type != "private" or _role_of(u.id) != "admin":
         return
     try:
+        level, parts = OK, []
         data = await asyncio.to_thread(USAGE.fetch)
         if isinstance(data, str):
             log("*", f"usage fetch failed: {data}")
-            return
-        level, text = USAGE.status(data)
+        else:
+            level, warn = USAGE.status(data)
+            parts += [warn] if warn else []
+        down = await asyncio.to_thread(USAGE.service)
+        if isinstance(down, str):
+            log("*", f"status fetch failed: {down}")
+        else:
+            svc_level, warn = USAGE.service_status(down)
+            if svc_level != OK:   # a slowdown is for /status only
+                level = max(level, svc_level)
+                parts.append(warn)
         if not USAGE.should_warn(c.id, level):
             return
+        text = "\n".join(parts)
         await m.reply_text(text)
         log(">", f"BUDGET chat={c.id} level={level} {text!r}")
     except Exception as e:

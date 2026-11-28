@@ -79,7 +79,7 @@ Both are read at start and written only by the bridge (atomic rename); the hooks
 
 ## Usage report
 
-`usage.py` reads Claude Code's OAuth token from disk and calls the undocumented endpoint Claude Code's `/usage` uses. It is **opt-in** (`TELEGRAM_USAGE=1`): off, `bot.py` does not even construct `Usage` (which would load `TELEGRAM_BUDGET_PY`, a Python file). Never refresh the token from here: it would rotate it under the live session. The parse is defensive; the endpoint can change without notice.
+`usage.py` reads Claude Code's OAuth token from disk and calls the undocumented endpoint Claude Code's `/usage` uses. It is **opt-in** (`TELEGRAM_USAGE=1`): off, `bot.py` does not even construct `Usage` (which would load `TELEGRAM_BUDGET_PY`, a Python file). Never refresh the token from here: it would rotate it under the live session. The parse is defensive; the endpoint can change without notice. With the report on it also reads `status.anthropic.com` (public, needs a User-Agent: urllib's default gets a 403) for `TELEGRAM_STATUS_COMPONENTS`: a major outage is level OUT, the agent cannot answer either way.
 
 ## Hooks
 
