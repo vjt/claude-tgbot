@@ -12,7 +12,7 @@ Someone asked you to shut down, or you're about to `/clear` voluntarily. Tie off
 1. **Ack in Telegram** — same chat as `/start`:
 
    ```bash
-   CHAT_ID=$(grep -m1 '^TELEGRAM_ADMIN_USER_IDS=' .env | cut -d= -f2 | tr -d '\r' | cut -d, -f1)
+   CHAT_ID=$(python3 -c 'import json; print(next(k for k, v in json.load(open("users.json")).items() if v["role"] == "admin"))')
    TG_SEND="$(dirname "$(readlink -f .claude/hooks/gate-permission.py)")/../bin/tg-send"
    echo 'a dopo.' | "$TG_SEND" --env .env --chat "$CHAT_ID"
    ```

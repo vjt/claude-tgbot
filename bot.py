@@ -17,7 +17,7 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   ERROR <stage> <detail>
 
-/bolletta, /stop, /status, /allow and /chats are answered by the bridge itself, never by the agent.
+/bolletta, /stop, /status, /users, /chats and /allow are answered by the bridge itself, never by the agent.
 """
 from __future__ import annotations
 
@@ -63,14 +63,14 @@ ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
 
-# The bot interprets six commands directly: /start (identity bootstrap),
+# The bot interprets seven commands directly: /start (identity bootstrap),
 # /bolletta (the usage), /stop (interrupt the agent's turn), /status (is it
-# working, what is queued), /allow and /chats (the groups it listens in): all but
+# working, what is queued), /users, /chats and /allow (who reaches it): all but
 # /start without the agent, so they work when it is busy or out of tokens, and the
 # agent never gets to change who reaches it. Every other slash-command flows through as a
 # COMMAND event — the agent owns the vocabulary, so adding a new command never
 # requires a bot change.
-RESERVED_COMMANDS = {"start", "bolletta", "stop", "status", "allow", "chats"}
+RESERVED_COMMANDS = {"start", "bolletta", "stop", "status", "allow", "chats", "users"}
 # hooks/turn.py writes this while the agent works on a Telegram request: the
 # bridge shows 'typing…' in the chats it lists, for at most BUSY_MAX seconds.
 BUSY_FILE = CONSUMER_DIR / "busy.json"
@@ -126,58 +126,45 @@ MAX_FILE_BYTES = (2000 if LOCAL_MODE else 20) * 1024 * 1024
 GET_FILE_READ_TIMEOUT = 900.0
 
 
-def _parse_ids(spec: str) -> set[int]:
-    out: set[int] = set()
-    for part in (spec or "").split(","):
-        part = part.strip()
-        if not part:
-            continue
-        try:
-            out.add(int(part))
-        except ValueError:
-            continue
-    return out
-
-
-ADMIN_USER_IDS = _parse_ids(ENV.get("TELEGRAM_ADMIN_USER_IDS", ""))
-PUBLISHER_USER_IDS = _parse_ids(ENV.get("TELEGRAM_PUBLISHER_USER_IDS", ""))
-# Viewers reach the agent but carry no authority: the bridge forwards their
-# events like anyone else's, and the agent decides what (not) to do with them.
-# The distinction is enforced agent-side via the role tag, not here.
-VIEWER_USER_IDS = _parse_ids(ENV.get("TELEGRAM_VIEWER_USER_IDS", ""))
-ALLOWED_USER_IDS = ADMIN_USER_IDS | PUBLISHER_USER_IDS | VIEWER_USER_IDS  # union = can reach the agent
-
-# The groups the bridge listens in, {"<chat_id>": "<title>"}: written only by an admin's /allow (in the
-# group) and /chats (in private), never in .env, so there is one place to look. A private chat has
-# chat_id == user_id, so an allowed user's DM is a chat by definition and is never listed here.
+# Who reaches the agent, {"<user_id>": {"role": "admin|publisher|viewer", "name": "<for /users>"}}, and the
+# groups the bridge listens in, {"<chat_id>": "<title>"}: two files in the consumer dir, never .env, so there is
+# one place to look. Publishers, viewers and groups are managed from Telegram by an admin (/users, /chats,
+# /allow, the buttons of an access request); admins only on disk: they are the operator's root of trust, and
+# the bridge never makes, changes or drops one. A private chat has chat_id == user_id, so an allowed user's DM
+# passes without being listed. Viewers reach the agent but carry no authority: the agent decides what (not)
+# to do with them, from the role tag.
+USERS_FILE = CONSUMER_DIR / "users.json"
 CHATS_FILE = CONSUMER_DIR / "chats.json"
+ROLES = ("admin", "publisher", "viewer")
 CHATS_DATA = re.compile(r"^chats:rm:(-?\d+)$")
+# users: from the /users list (redrawn after the tap), access: from an access request (the message notes it)
+USERS_DATA = re.compile(r"^(users|access):(publisher|viewer|rm):(\d+)$")
 
 
-def _load_chats() -> dict[int, str]:
+def _load(path: Path) -> dict:
     try:
-        return {int(k): v for k, v in json.loads(CHATS_FILE.read_text()).items()}
+        return {int(k): v for k, v in json.loads(path.read_text()).items()}
     except FileNotFoundError:
         return {}
 
 
-def _save_chats() -> None:
-    tmp = CHATS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({str(k): v for k, v in CHATS.items()}, ensure_ascii=False, indent=1) + "\n")
-    tmp.rename(CHATS_FILE)
+def _save(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({str(k): v for k, v in data.items()}, ensure_ascii=False, indent=1) + "\n")
+    tmp.rename(path)
 
 
-CHATS = _load_chats()
+USERS = {k: v for k, v in _load(USERS_FILE).items() if v.get("role") in ROLES}
+CHATS = _load(CHATS_FILE)
+ASKED: set[int] = set()  # unknown users whose access request went to the admins, once per run
 
 
 def _role_of(user_id: int) -> str:
-    if user_id in ADMIN_USER_IDS:
-        return "admin"
-    if user_id in PUBLISHER_USER_IDS:
-        return "publisher"
-    if user_id in VIEWER_USER_IDS:
-        return "viewer"
-    return "none"
+    return USERS.get(user_id, {}).get("role", "none")
+
+
+def _admins() -> list[int]:
+    return [uid for uid, u in USERS.items() if u["role"] == "admin"]
 
 
 # Telegram caps a text message at 4096 chars, so this bound never truncates a
@@ -257,9 +244,9 @@ def _authorize(update: Update) -> tuple[bool, str]:
     c = update.effective_chat
     if not u or not c:
         return False, "no-user-or-chat"
-    if not ALLOWED_USER_IDS or u.id not in ALLOWED_USER_IDS:
+    if u.id not in USERS:
         return False, "user-not-allowed"
-    if c.id not in CHATS and c.id not in ALLOWED_USER_IDS:
+    if c.id not in CHATS and c.id not in USERS:
         return False, "chat-not-allowed"
     return True, "ok"
 
@@ -300,6 +287,27 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text(
             f"your user_id is {uid}, chat_id is {cid}. not authorized — ask operator to allow."
         )
+        if c.type == "private" and uid not in USERS and uid not in ASKED:
+            await _ask_access(context.bot, u)
+
+
+def _access_keyboard(uid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("👤 publisher", callback_data=f"access:publisher:{uid}"),
+                                  InlineKeyboardButton("👁 viewer", callback_data=f"access:viewer:{uid}"),
+                                  InlineKeyboardButton("❌ no", callback_data=f"access:rm:{uid}")]])
+
+
+async def _ask_access(bot, u) -> None:
+    """An unknown user's /start in private: every admin gets it with a button per role. Once per run, so
+    a stranger hammering /start cannot flood them."""
+    ASKED.add(u.id)
+    who = f"{u.full_name}" + (f" (@{u.username})" if u.username else "") + f", id {u.id}"
+    for admin in _admins():
+        try:
+            await bot.send_message(admin, f"🔑 {who} chiede di entrare.", reply_markup=_access_keyboard(u.id))
+        except Exception as e:
+            log("*", f"ACCESS ask to {admin} failed: {e!r}")
+    log("*", f"ACCESS asked user_id={u.id} name={u.full_name!r}")
 
 
 async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -416,7 +424,7 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     m = update.effective_message
     if not m:
         return
-    admin = update.effective_user.id in ADMIN_USER_IDS
+    admin = _role_of(update.effective_user.id) == "admin"
     text = await asyncio.to_thread(_status_text, admin)
     data = await asyncio.to_thread(BOLLETTA.fetch)
     if not isinstance(data, str):
@@ -452,7 +460,7 @@ async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     known = c.id in CHATS
     CHATS[c.id] = c.title or str(c.id)
-    _save_chats()
+    _save(CHATS_FILE, CHATS)
     log("*", f"ALLOW chat={c.id} title={CHATS[c.id]!r} by={_username_of(update)}")
     await m.reply_text("già ascoltavo qui." if known else "ok, ascolto qui.")
 
@@ -479,7 +487,7 @@ async def _on_chats(update: Update) -> None:
     cid = int(CHATS_DATA.match(q.data).group(1))
     title = CHATS.pop(cid, None)
     if title is not None:
-        _save_chats()
+        _save(CHATS_FILE, CHATS)
         log("*", f"DISALLOW chat={cid} title={title!r} by={_username_of(update)}")
     await q.answer(f"tolta: {title}" if title is not None else "già tolta")
     text, kb = _chats_view(update.get_bot().username)
@@ -487,6 +495,77 @@ async def _on_chats(update: Update) -> None:
         await q.edit_message_text(text, reply_markup=kb)
     except Exception as e:
         log("*", f"CHATS edit failed: {e!r}")
+
+
+ROLE_ICON = {"admin": "🛡", "publisher": "👤", "viewer": "👁"}
+
+
+def _users_view() -> tuple[str, InlineKeyboardMarkup | None]:
+    """The list and, for each publisher and viewer, a button to swap the role and one to drop it.
+    Admins are listed without buttons: they change only on disk."""
+    lines = ["Chi mi raggiunge (gli admin si cambiano solo in users.json):"]
+    rows = []
+    for uid, u in sorted(USERS.items(), key=lambda kv: (ROLES.index(kv[1]["role"]), kv[1].get("name", ""))):
+        name = u.get("name") or str(uid)
+        lines.append(f"{ROLE_ICON[u['role']]} {name} — {u['role']} ({uid})")
+        if u["role"] != "admin":
+            other = "viewer" if u["role"] == "publisher" else "publisher"
+            rows.append([InlineKeyboardButton(f"{ROLE_ICON[other]} {name} → {other}", callback_data=f"users:{other}:{uid}"),
+                         InlineKeyboardButton(f"❌ {name}", callback_data=f"users:rm:{uid}")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows) if rows else None
+
+
+async def on_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/users — an admin, in private: who reaches the agent, with buttons for publishers and viewers.
+    Someone new is added from the request their /start in private sends to the admins."""
+    u, c, m = update.effective_user, update.effective_chat, update.effective_message
+    if not u or not c or not m:
+        return
+    if _role_of(u.id) != "admin" or c.type != "private":
+        await _deny(update, "COMMAND")
+        return
+    text, kb = _users_view()
+    await m.reply_text(text, reply_markup=kb)
+    log("<", f"COMMAND /users chat={c.id} {_tail(update)}")
+
+
+async def _on_users(update: Update) -> None:
+    """A tap on a /users button or on an access request: set the role or drop the user. Only an admin,
+    and never on an admin."""
+    q = update.callback_query
+    if _role_of(update.effective_user.id) != "admin":
+        await q.answer("solo un admin", show_alert=True)
+        return
+    source, action, uid = USERS_DATA.match(q.data).groups()
+    uid = int(uid)
+    if _role_of(uid) == "admin":
+        await q.answer("gli admin si cambiano solo in users.json", show_alert=True)
+        return
+    by = _username_of(update)
+    if action == "rm":
+        gone = USERS.pop(uid, None)
+        note = "❌ fuori" if gone else "❌ no"
+    else:
+        name = USERS.get(uid, {}).get("name")
+        if not name:
+            try:
+                ch = await update.get_bot().get_chat(uid)
+                name = ch.full_name or ch.username or str(uid)
+            except Exception:
+                name = str(uid)
+        USERS[uid] = {"role": action, "name": name}
+        note = f"{ROLE_ICON[action]} {action}"
+    _save(USERS_FILE, USERS)
+    log("*", f"USERS {action} user_id={uid} by={by} from={source}")
+    await q.answer(note)
+    try:
+        if source == "users":
+            text, kb = _users_view()
+            await q.edit_message_text(text, reply_markup=kb)
+        else:
+            await q.edit_message_text(f"{q.message.text or ''}\n\n→ {note} ({by})")
+    except Exception as e:
+        log("*", f"USERS edit failed: {e!r}")
 
 
 async def _typing_loop(app: Application) -> None:
@@ -513,7 +592,7 @@ async def _after_event(update: Update) -> None:
     u, c, m = update.effective_user, update.effective_chat, update.effective_message
     if c and m:
         EMITTED.append(f"{c.id}:{m.message_id}")
-    if not u or not c or not m or c.type != "private" or u.id not in ADMIN_USER_IDS:
+    if not u or not c or not m or c.type != "private" or _role_of(u.id) != "admin":
         return
     try:
         data = await asyncio.to_thread(BOLLETTA.fetch)
@@ -721,6 +800,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if CHATS_DATA.match(q.data or ""):
         await _on_chats(update)
         return
+    if USERS_DATA.match(q.data or ""):
+        await _on_users(update)
+        return
     try:
         await q.answer()
     except Exception:
@@ -761,15 +843,20 @@ async def _on_perm(update: Update) -> None:
 
 
 async def _post_init(app: Application) -> None:
-    # Register /bolletta so Telegram autocompletes it, keeping whatever the consumer registered.
+    # Register the bridge's own commands so Telegram lists them, together after whatever the consumer
+    # registered (kept as it is).
     try:
         cmds = list(await app.bot.get_my_commands())
-        have = {c.command for c in cmds}
         ours = [BotCommand("bolletta", "uso del piano Claude e reset"),
                 BotCommand("stop", "ferma il turno dell'agente"),
-                BotCommand("status", "l'agente sta lavorando? cosa c'è in coda")]
-        if any(c.command not in have for c in ours):
-            await app.bot.set_my_commands(cmds + [c for c in ours if c.command not in have])
+                BotCommand("status", "l'agente sta lavorando? cosa c'è in coda"),
+                BotCommand("users", "chi mi raggiunge (admin, in privato)"),
+                BotCommand("chats", "i gruppi dove ascolto (admin, in privato)"),
+                BotCommand("allow", "ascolta in questo gruppo (admin, /allow@bot)")]
+        mine = {c.command for c in ours}
+        want = [c for c in cmds if c.command not in mine] + ours
+        if [(c.command, c.description) for c in want] != [(c.command, c.description) for c in cmds]:
+            await app.bot.set_my_commands(want)
     except Exception as e:
         log("*", f"set_my_commands failed: {e!r}")
     app.create_task(_typing_loop(app))
@@ -791,9 +878,13 @@ def main() -> int:
     # buried the event log under hundreds of MB. Only surface real HTTP failures.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     INBOX.mkdir(exist_ok=True)
-    if "TELEGRAM_ALLOWED_CHAT_IDS" in ENV:
-        emit("ERROR", "config", "TELEGRAM_ALLOWED_CHAT_IDS in .env is ignored: the groups are in chats.json (/allow, /chats)")
-        log("*", "TELEGRAM_ALLOWED_CHAT_IDS in .env ignored")
+    for key in ("TELEGRAM_ALLOWED_CHAT_IDS", "TELEGRAM_ADMIN_USER_IDS", "TELEGRAM_PUBLISHER_USER_IDS",
+                "TELEGRAM_VIEWER_USER_IDS"):
+        if key in ENV:
+            emit("ERROR", "config", f"{key} in .env is ignored: users and groups are in users.json and chats.json")
+            log("*", f"{key} in .env ignored")
+    if not _admins():
+        emit("ERROR", "config", "no admin in users.json: nobody can manage the bridge")
     builder =ApplicationBuilder().token(TOKEN).post_init(_post_init)
     if LOCAL_MODE:
         builder = (
@@ -810,6 +901,7 @@ def main() -> int:
     app.add_handler(CommandHandler("status", on_status))
     app.add_handler(CommandHandler("allow", on_allow))
     app.add_handler(CommandHandler("chats", on_chats))
+    app.add_handler(CommandHandler("users", on_users))
     app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))

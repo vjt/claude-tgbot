@@ -69,9 +69,6 @@ $EDITOR .env
 ```
 TELEGRAM_BOT_TOKEN=<from_BotFather>
 TELEGRAM_BOT_USERNAME=<bot_username_without_@>
-TELEGRAM_ADMIN_USER_IDS=<id_of_operator>
-TELEGRAM_PUBLISHER_USER_IDS=<id_of_publisher>
-TELEGRAM_VIEWER_USER_IDS=<id_of_viewer>
 # Optional: local Bot API server, see "File uploads"
 TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 # optional: deliver what arrived while the bridge was down (default: dropped at start)
@@ -103,14 +100,18 @@ echo 'hello everyone' | ~/code/claude-tgbot/bin/tg-send --env ~/code/<consumer>/
 
 Hard boundary at the bot layer, not the LLM layer. Three roles, one chat scope:
 
-- **admins** (`TELEGRAM_ADMIN_USER_IDS`) — full access, and receive permission-prompt DMs from the Claude Code hook when the agent attempts a tool outside its allow-list.
-- **publishers** (`TELEGRAM_PUBLISHER_USER_IDS`) — can talk to the bot (messages, documents, commands) but do not receive permission prompts.
-- **viewers** (`TELEGRAM_VIEWER_USER_IDS`) — reach the agent but carry **no authority**. Their events are forwarded tagged `role=viewer` and the agent does not act on their instructions. Use for people who should be present in the chat and visible to the agent without being able to task it. No permission prompts.
+Who is who lives in `users.json` in the consumer dir, `{"<user_id>": {"role": "admin|publisher|viewer", "name": "…"}}`; the groups in `chats.json`, `{"<chat_id>": "<title>"}`. Never in `.env`: a leftover `TELEGRAM_*_IDS` key there is ignored, with an `ERROR config` event.
+
+- **admins** — full access, and receive permission-prompt DMs from the Claude Code hook when the agent attempts a tool outside its allow-list. Written **only by hand** in `users.json` (the first one at install): the bridge never makes, changes or drops an admin.
+- **publishers** — can talk to the bot (messages, documents, commands) but do not receive permission prompts.
+- **viewers** — reach the agent but carry **no authority**. Their events are forwarded tagged `role=viewer` and the agent does not act on their instructions. Use for people who should be present in the chat and visible to the agent without being able to task it. No permission prompts.
 - **everyone else** — events from non-listed users or chats are dropped: one `DENIED` line in `bot.log`, nothing on stdout, no reply. They **never reach** the agent, not even as a notice, so a group the bot sits in costs the agent nothing.
 
 Additionally, the chat must be an allowed user's DM or a group in `chats.json` (consumer dir). An admin messaging from an unknown group is still denied.
 
-Groups are managed from Telegram, never in `.env`: an admin adds the bot to the group and types `/allow@thisbot` there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats`, admin in private, lists the groups with a ❌ button to drop each one. The bridge answers both itself, the agent never sees them. A `TELEGRAM_ALLOWED_CHAT_IDS` left in `.env` is ignored, with an `ERROR config` event.
+Publishers and viewers are managed from Telegram, by an admin in private: `/users` lists everyone, with a button to swap a publisher to viewer and back and one to drop them. Someone new sends `/start` to the bot in private: every admin gets a DM with 👤 publisher / 👁 viewer / ❌ no (once per run of the bridge, so a stranger cannot flood them).
+
+Groups are managed from Telegram, never in `.env`: an admin adds the bot to the group and types `/allow@thisbot` there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats`, admin in private, lists the groups with a ❌ button to drop each one. The bridge answers both itself, the agent never sees them.
 
 Every forwarded event carries a `role=admin|publisher|viewer` tag so the agent can differentiate (e.g. act on an admin's `/status` without asking, ask confirmation for a publisher's destructive command, decline a viewer's outright). Precedence is admin > publisher > viewer, so an id listed in two lists resolves to the strongest.
 
@@ -231,7 +232,7 @@ It suits an agent that runs on Claude Code's own rules. An agent behind `gate-pe
 
 ### Permission gate (Claude Code hook)
 
-`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, every admin (`TELEGRAM_ADMIN_USER_IDS`) gets the request as a DM with the buttons of `permission.py` (above, same code) and the hook waits for the tap: ✅ sì allows this call, ✅ sempre also appends the narrowest rule (shown in the DM) to the project's `.claude/settings.local.json`, ❌ no denies. No tap within `TELEGRAM_PERM_WAIT` seconds: denied, the agent is told not to retry on its own, and the DM says so. No admin, or no DM left: `ask`, Claude Code's own prompt. Publishers are not asked. The `.env` and `perm/` come from the consumer dir, the project dir unless given as the argument (`python3 …/gate-permission.py /path/to/consumer`).
+`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, every admin (`users.json`) gets the request as a DM with the buttons of `permission.py` (above, same code) and the hook waits for the tap: ✅ sì allows this call, ✅ sempre also appends the narrowest rule (shown in the DM) to the project's `.claude/settings.local.json`, ❌ no denies. No tap within `TELEGRAM_PERM_WAIT` seconds: denied, the agent is told not to retry on its own, and the DM says so. No admin, or no DM left: `ask`, Claude Code's own prompt. Publishers are not asked. The `.env`, `users.json` and `perm/` come from the consumer dir, the project dir unless given as the argument (`python3 …/gate-permission.py /path/to/consumer`).
 
 Rule grammar, a superset of Claude Code's own:
 

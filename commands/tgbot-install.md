@@ -126,12 +126,10 @@ umask 077
 cat > .env <<EOF
 TELEGRAM_BOT_TOKEN=$TOKEN
 TELEGRAM_BOT_USERNAME=<pending>
-TELEGRAM_ADMIN_USER_IDS=
-TELEGRAM_PUBLISHER_USER_IDS=
 EOF
 ```
 
-Empty allowlists = deny-all for everything except `/start` (the bot's identity-bootstrap handler). Safe default.
+No `users.json` yet = deny-all for everything except `/start` (the bot's identity-bootstrap handler). Safe default.
 
 ### 4. Install + start the bot service only (not watchdog yet — it needs pane activity to track)
 
@@ -174,23 +172,17 @@ Wait for the user's signal before proceeding. Don't poll; just stop and wait for
 Use `AskUserQuestion` (sequentially):
 
 1. "Admin user_id (the primary operator — you):"
-2. "Publisher user_id (second authorized user, or leave blank):"
 
 Validate they parse as integers. On parse failure, re-prompt.
 
-### 7. Update .env
+### 7. Write users.json with the admin
 
 ```bash
-cat > .env <<EOF
-TELEGRAM_BOT_TOKEN=$TOKEN
-TELEGRAM_BOT_USERNAME=<pending>
-TELEGRAM_ADMIN_USER_IDS=$ADMIN_ID
-TELEGRAM_PUBLISHER_USER_IDS=$PUBLISHER_ID
-EOF
-chmod 600 .env
+printf '{"%s": {"role": "admin", "name": "operator"}}\n' "$ADMIN_ID" > users.json
+chmod 600 users.json
 ```
 
-After the restart in step 11, the admin types `/allow@<bot>` in the group: groups live in `chats.json`, never in `.env`.
+The only admin written by hand; everyone else comes from Telegram after the restart in step 11: a publisher sends `/start` to the bot in private and the admin taps 👤 publisher in the DM it gets, and the admin types `/allow@<bot>` in the group. Users and groups live in `users.json` and `chats.json`, never in `.env`.
 
 ### 8. Install consumer `.claude/` — hook, settings, skills
 

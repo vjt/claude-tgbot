@@ -51,12 +51,20 @@ def main() -> None:
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
 
 
+def _admins(users: Path) -> list[str]:
+    """The admins in the bridge's users.json, the only list of who reaches the agent."""
+    try:
+        return [uid for uid, u in json.loads(users.read_text()).items() if u.get("role") == "admin"]
+    except (OSError, ValueError):
+        return []
+
+
 def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_note: str) -> tuple[str | None, str]:
     """DM every admin the request with the buttons and wait for a tap: ("y" | "a" | "n", who) or (None, why)
     with why "nodm" (no admin, or nothing left), "pane" (decided in the pane) or "timeout". Shared with
     gate-permission.py, which has no dialog to watch: watch_pane=False."""
     env = _env(consumer / ".env")
-    admins = [a.strip() for a in env.get("TELEGRAM_ADMIN_USER_IDS", "").split(",") if a.strip()]
+    admins = _admins(consumer / "users.json")
     if not admins:
         return None, "nodm"
     pid = secrets.token_hex(8)

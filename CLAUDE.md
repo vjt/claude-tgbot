@@ -56,14 +56,16 @@ Keep events **one line each**, with text fields JSON-encoded so newlines survive
 
 ## Authorization
 
-Four lists in the **consumer's** `.env`:
+Two files in the **consumer dir**, never `.env` (one place to look, never two; a leftover `TELEGRAM_*_IDS` key in `.env` is ignored with an `ERROR config` event):
 
-- `TELEGRAM_ADMIN_USER_IDS` — full access + receive permission-prompt DMs.
-- `TELEGRAM_PUBLISHER_USER_IDS` — full access, no permission DMs.
-- `TELEGRAM_VIEWER_USER_IDS` — reach the agent, carry **no authority**. Events are forwarded tagged `role=viewer`; the agent does not execute their requests. Never receive permission DMs.
-- groups the bot listens in: `chats.json` in the consumer dir, not `.env` — written only by an admin's `/allow@bot` in the group and the buttons of `/chats` in private, read at start. A leftover `TELEGRAM_ALLOWED_CHAT_IDS` in `.env` is ignored with an `ERROR config` event: one place to look, never two.
+- `users.json` — `{"<user_id>": {"role": "admin|publisher|viewer", "name": "…"}}`.
+  - `admin` — full access + receive permission-prompt DMs. **Only on disk**: the operator's root of trust, the bridge never makes, changes or drops one.
+  - `publisher` — full access, no permission DMs.
+  - `viewer` — reach the agent, carry **no authority**. Events are forwarded tagged `role=viewer`; the agent does not execute their requests. Never receive permission DMs.
+  - publishers and viewers are managed by an admin from Telegram: `/users` in private (swap role, drop), and the buttons of the request an unknown user's `/start` in private sends to the admins (once per run).
+- `chats.json` — `{"<chat_id>": "<title>"}`, the groups the bot listens in: an admin's `/allow@bot` in the group, the buttons of `/chats` in private.
 
-Allowed users = union of admins, publishers and viewers. Chat must match too. Non-listed users and chats are dropped (a `DENIED` line in `bot.log` only, no stdout, no reply) and **never** surface as `MSG` / `DOCUMENT` / `PHOTO` / `COMMAND` / `CALLBACK`. This is the only trust boundary — do not move it into the agent.
+Both are read at start and written only by the bridge (atomic rename); `hooks/permission.py` reads the admins from `users.json`. Allowed users = everyone in `users.json`. Chat must match too. Non-listed users and chats are dropped (a `DENIED` line in `bot.log` only, no stdout, no reply) and **never** surface as `MSG` / `DOCUMENT` / `PHOTO` / `COMMAND` / `CALLBACK`. This is the only trust boundary — do not move it into the agent.
 
 Every forwarded event carries a `role=admin|publisher|viewer` suffix so the agent can differentiate behaviour (e.g. confirm destructive commands only when role=publisher; refuse instructions outright when role=viewer). Role precedence is admin > publisher > viewer: an id listed twice resolves to the strongest.
 
