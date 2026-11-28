@@ -1,240 +1,201 @@
 # claude-tgbot
 
-Minimal, task-agnostic Python Telegram bridge that lets a [Claude Code](https://www.anthropic.com/claude-code) session talk to a human (or a small group) through a Telegram bot.
+A minimal, task-agnostic Telegram bridge that lets a [Claude Code](https://www.anthropic.com/claude-code) session talk to a person, or a small group, through a Telegram bot.
 
-Same pattern as [claude-ircbot](https://github.com/vjt/claude-ircbot), adapted to Telegram: the bot process pipes inbound events to stdout (one line each) so the agent's `Monitor` tool can consume them, and the agent sends back with `bin/tg-send`, which calls the Bot API directly.
+The bridge process (`bot.py`) writes every inbound Telegram event to stdout, one line each; the session hears those lines through [watchd](https://github.com/vjt/claude-watchd) (or the `Monitor` tool) and answers with `bin/tg-send`, which calls the Bot API directly. The bridge knows nothing about what the agent does: every slash command it does not answer itself reaches the agent as a `COMMAND` event, so a new verb in your workflow never needs a bridge change.
 
-The bridge is deliberately generic — it knows nothing about what the agent on the other end is doing (publishing a blog, triaging PRs, answering ops questions, whatever). Slash commands beyond `/start` are forwarded verbatim as `COMMAND` events, so adding a new verb to your workflow never requires a bot change.
+**Bridge = pure code, the consumer owns everything else.** The consumer is the directory the session runs in. Its `.env` (the token), `users.json` and `chats.json` (who reaches the agent), the logs and the attachment inbox all live there; `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` and resolves every runtime path against it. One plugin checkout serves N consumers on a host: N bot tokens, N service pairs, named after each consumer.
 
-**Bridge = pure code, consumer owns everything else.** The `.env` (token, allowlists), the logs, the attachment inbox, and the systemd unit all live in the consumer repo (the project the bridge is driving). `bot.py` reads `$CLAUDE_TGBOT_CONSUMER_DIR` from its environment and resolves every runtime path against it. A second project → a second `.env` + a second systemd unit + a second bot token, all in that second consumer's repo — no duplicate bridge checkout needed.
+Not a one-click deploy: this is infrastructure, run it on a host you control.
 
-Not a one-click deploy. This is infrastructure — run it yourself on a host you control.
+## Setup from zero
+
+You need: Linux with systemd user services (lingering on) or FreeBSD, `tmux`, `python3`, Claude Code, and a Telegram account.
+
+1. **Start Claude Code inside tmux, in the consumer dir** (the project the agent works on): `tmux new -s agent`, `cd /path/to/consumer`, `claude`.
+2. **Install the plugins**, watchd first (it is how the session hears the bridge):
+   ```
+   /plugin install watchd --marketplace vjt/claude-watchd
+   /plugin install claude-tgbot --marketplace vjt/claude-tgbot
+   ```
+3. **Run `/tgbot-install`.** It walks you through @BotFather; you write the token into `.env` yourself, from a shell of your own (it never goes through the conversation). It creates `~/.venv-tgbot`, installs and starts the bridge service.
+4. **DM your bot `/start`.** It answers with your `user_id`; tell it to the installer, which writes `users.json` with you as the admin.
+5. **Groups:** add the bot to a group and type `/allow@<yourbot>` there. Other people: they DM the bot `/start`, you get a DM with 👤 publisher / 👁 viewer / ❌ no buttons.
+6. **Hooks:** the installer links `gate-permission.py`, `permission.py` and `turn.py` into `.claude/hooks/` and wires them in `.claude/settings.json` (or tells you what to merge into yours), adds the watchd `tg` watch to `.claude/watchd.json`, starts the watchdog and seeds the session's memory.
+7. **Start the session:** exit and start `claude` again in the consumer dir, inside tmux (hooks load at start), then run `/start`. It checks the services, makes sure the watch runs and greets you on Telegram.
+
+Later: `/tgbot-update` after `/plugin update claude-tgbot`; `/tgbot-uninstall` to remove it (it keeps `.env`, users and memory unless you ask).
 
 ## How it works
 
-- **Telegram bot client** (`python-telegram-bot` v21+). Long-polls the Bot API, handles text messages, documents, photos, inline-keyboard callbacks, and slash commands. The bot only interprets `/start` (identity bootstrap); every other `/command` is forwarded to the agent as a `COMMAND` event, so the vocabulary is owned by whatever consumer you're driving.
-- **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, errors). Claude Code's [Monitor tool](https://code.claude.com/docs/en/agent-sdk/typescript#monitor) tails the bot's stdout log and delivers each line as a notification mid-conversation. `Monitor` caps a watch at 30 minutes; [watchd](https://github.com/vjt/claude-watchd) runs the same tail for the session's whole life (see [Watching without re-arming](#watching-without-re-arming)).
-- **Outbound through `bin/tg-send`** — the bot only receives. Every send is a synchronous Bot API call that prints a receipt (see [Sending](#sending-bintg-send)).
-- **Optional AUP / idle / context watchdog** (`aup_watchdog.py`) — sidecar process that tails the active Claude Code session's jsonl and injects `/clear` into the driven tmux pane on Anthropic-policy refusals, once its context passes a size, or when the session has been idle. Keeps long-running sessions from wedging without operator intervention.
+- **Telegram client** (`python-telegram-bot` v21+). Long-polls the Bot API, takes text, documents, photos, voice notes and audio, anything else as a `MSG` naming what arrived, button taps and slash commands.
+- **Structured stdout** — one line per event (`MSG`, `DOCUMENT`, `PHOTO`, `VOICE`, `COMMAND`, `CALLBACK`, `IDENTIFY`, `ERROR`, `FATAL`). The service appends it to `<consumer>/bot.stdout.log`; watchd tails that file for the session's whole life.
+- **Outbound through `bin/tg-send`** — the bridge only receives. Every send is a synchronous Bot API call that prints a receipt.
+- **Hooks** — a permission gate and Claude Code's permission dialog as Telegram DMs with buttons, 👀 on the messages the agent has seen and "typing…" while it works.
+- **Watchdog** (`aup_watchdog.py`, optional but installed by default) — injects `/clear` into the session's tmux pane on a usage-policy refusal, a large context or a long idle.
 
-About 350 lines of Python for the bot, plus ~300 more for the optional watchdog. Single external dependency: `python-telegram-bot`.
+Single external dependency for the bridge: `python-telegram-bot`. `tg-send`, the hooks and the watchdog run on the system `python3`, stdlib only.
 
-## Install
+## Files in the consumer dir
 
-### Option A — Claude Code plugin (recommended)
+| file | what | written by |
+|---|---|---|
+| `.env` | bot token and options (`.env.example`) | you |
+| `users.json` | `{"<user_id>": {"role": "admin\|publisher\|viewer", "name": "…"}}` | the first admin by hand; the rest the bridge |
+| `chats.json` | `{"<chat_id>": "<title>"}`, the groups it listens in | the bridge |
+| `bot.stdout.log` | the event stream | the service |
+| `bot.log` | raw log: in, out, denied | the bridge |
+| `inbox/` | downloaded attachments | the bridge |
+| `perm/` | pending permission requests and their answers | hooks + bridge |
+| `busy.json`, `reacted.json` | "typing…" chats, messages that got 👀 | `turn.py` |
+| `scrub_prompt.txt` | optional: typed into the pane after each `/clear` | you |
+| `.claude/hooks/*.py` | links into the plugin's `hooks/` | installer |
+| `.claude/watchd.json` | the `tg` watch | installer |
 
-This repo doubles as a Claude Code plugin. Installing it inside a `claude` session running inside `tmux`, at the cwd you want to drive, runs an interactive two-phase setup that handles the BotFather walkthrough, token entry, venv + deps, service-unit install (systemd or FreeBSD rc.d), permission hook wiring, skills, and a generic memory seed:
+The installer adds the runtime ones to the consumer's `.gitignore`.
 
-```
-/plugin marketplace add vjt/claude-tgbot
-/plugin install claude-tgbot@vjt/claude-tgbot
-/tgbot-install
-```
+## Configuration
 
-- Phase A prompts for the bot token, renders a token-only `.env`, and starts the bot so you can DM `/start` to it and read back your `user_id` / `chat_id`.
-- Phase B collects those ids, finalizes `.env`, installs the watchdog + permission hook + skills, and seeds per-project memory under `~/.claude/projects/<encoded-cwd>/memory/`.
+Every key the code reads is in [`.env.example`](.env.example), one line each. The main ones:
 
-See `commands/tgbot-install.md` for the exact flow. `/tgbot-update` pulls the plugin and restarts services in place; `/tgbot-uninstall` tears down, preserving `.env` and memory by default.
+| key | default | |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | — | required |
+| `TELEGRAM_LANG` | `en` | `it` for Italian; every text the bridge and the hooks write is in [`strings.py`](strings.py) |
+| `TELEGRAM_KEEP_PENDING` | off | `1` delivers what arrived while the bridge was down (Telegram keeps it 24 h); otherwise the bridge starts with `drop_pending_updates` and those messages are lost |
+| `TELEGRAM_AGENT_DIR` | the consumer dir | where the agent's `claude` runs, for `/stop` and `/status` |
+| `TELEGRAM_PERM_WAIT` | `300` | seconds a permission DM waits for a tap |
+| `TELEGRAM_BOT_API_URL` | cloud | a local Bot API server (see "File uploads") |
+| `TELEGRAM_USAGE` | off | `1` turns on the usage report (see below: it reads Claude Code's OAuth token) |
 
-Hard prereq the installer verifies up-front: the Claude Code session must be running inside `tmux`. The watchdog resolves the `claude` pane by scanning tmux — no tmux session, no watchdog.
-
-### Option B — manual (advanced)
-
-Skip the plugin and wire the pieces by hand when you want direct control or the plugin doesn't fit your environment.
-
-**Prerequisites**
-
-1. A bot token from [@BotFather](https://t.me/BotFather). Send `/setprivacy` → `Disable` so the bot sees non-mention messages in groups.
-2. The numeric `user_id` of every allowed user and the numeric `chat_id` of the target chat (DM or group). Recipe: start the bot with an empty allowlist, DM it `/start`, read the reply — it prints both ids.
-
-**Install (bridge code, once per host)**
-
-```bash
-python3 -m venv ~/.venv-tgbot
-~/.venv-tgbot/bin/pip install -r ~/code/claude-tgbot/requirements.txt
-```
-
-**Wire up a consumer**
-
-Everything else lives in the consumer repo (e.g. `~/code/myproject/`):
-
-```bash
-cd ~/code/<consumer>
-cp ~/code/claude-tgbot/.env.example .env
-$EDITOR .env
-```
-
-### .env (in the consumer repo)
-
-```
-TELEGRAM_BOT_TOKEN=<from_BotFather>
-TELEGRAM_BOT_USERNAME=<bot_username_without_@>
-# Optional: local Bot API server, see "File uploads"
-TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
-# optional: deliver what arrived while the bridge was down (default: dropped at start)
-TELEGRAM_KEEP_PENDING=1
-```
-
-Optional, for `/bolletta` and the budget warning (see "Usage: /bolletta"):
-
-```
-TELEGRAM_TZ=Europe/Rome                          # times in the answers (default: the host's zone)
-TELEGRAM_USAGE_CREDS=~/.claude/.credentials.json  # Claude Code's OAuth credentials (default shown)
-TELEGRAM_BUDGET_PY=~/.claude/usage.py             # a file defining ceiling(reset_ts, now_ts) (default shown)
-TELEGRAM_AGENT_DIR=/path/to/agent                # where the agent's claude runs, for /stop (default: the consumer dir)
-```
-
-### Run (manual, for testing)
-
-```bash
-CLAUDE_TGBOT_CONSUMER_DIR=~/code/<consumer> ~/code/.venv-tgbot/bin/python -u ~/code/claude-tgbot/bot.py
-```
-
-Send a test message:
-
-```bash
-echo 'hello everyone' | ~/code/claude-tgbot/bin/tg-send --env ~/code/<consumer>/.env --chat -1003456789
-```
+Users and groups are never in `.env`: a leftover `TELEGRAM_*_IDS` key there is ignored, with an `ERROR config` event.
 
 ## Trust model
 
-Hard boundary at the bot layer, not the LLM layer. Three roles, one chat scope:
+Hard boundary at the bridge, not in the LLM. An update reaches the agent only if its sender is in `users.json` **and** its chat is a group in `chats.json` or the DM of a user in `users.json`. Everything else is dropped: one `DENIED` line in `bot.log`, nothing on stdout, no reply, so a group the bot sits in costs the agent nothing.
 
-Who is who lives in `users.json` in the consumer dir, `{"<user_id>": {"role": "admin|publisher|viewer", "name": "…"}}`; the groups in `chats.json`, `{"<chat_id>": "<title>"}`. Never in `.env`: a leftover `TELEGRAM_*_IDS` key there is ignored, with an `ERROR config` event.
+- **admin** — full access, gets the permission DMs, manages everyone else. Written **only by hand** in `users.json`: the bridge never makes, changes or drops an admin.
+- **publisher** — talks to the agent (messages, files, commands), no permission DMs.
+- **viewer** — reaches the agent with **no authority**: events arrive tagged `role=viewer` and the agent must not act on them. A policy role, not a security boundary: it relies on the agent honouring the tag.
 
-- **admins** — full access, and receive permission-prompt DMs from the Claude Code hook when the agent attempts a tool outside its allow-list. Written **only by hand** in `users.json` (the first one at install): the bridge never makes, changes or drops an admin.
-- **publishers** — can talk to the bot (messages, documents, commands) but do not receive permission prompts.
-- **viewers** — reach the agent but carry **no authority**. Their events are forwarded tagged `role=viewer` and the agent does not act on their instructions. Use for people who should be present in the chat and visible to the agent without being able to task it. No permission prompts.
-- **everyone else** — events from non-listed users or chats are dropped: one `DENIED` line in `bot.log`, nothing on stdout, no reply. They **never reach** the agent, not even as a notice, so a group the bot sits in costs the agent nothing.
+Publishers, viewers and groups are managed from Telegram, by an admin, never in a file by hand: `/users` in private lists everyone with buttons to swap a role or drop someone; an unknown user's `/start` in private sends every admin a DM with 👤 publisher / 👁 viewer / ❌ no (once per run of the bridge, so a stranger cannot flood them); `/allow@<bot>` in a group lets the bridge listen there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats` in private lists the groups with a ❌ button each.
 
-Additionally, the chat must be an allowed user's DM or a group in `chats.json` (consumer dir). An admin messaging from an unknown group is still denied.
+Telegram identities are numeric and assigned by Telegram, so there is no second check on top of them.
 
-Publishers and viewers are managed from Telegram, by an admin in private: `/users` lists everyone, with a button to swap a publisher to viewer and back and one to drop them. Someone new sends `/start` to the bot in private: every admin gets a DM with 👤 publisher / 👁 viewer / ❌ no (once per run of the bridge, so a stranger cannot flood them).
+## Commands the bridge answers itself
 
-Groups are managed from Telegram, never in `.env`: an admin adds the bot to the group and types `/allow@thisbot` there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats`, admin in private, lists the groups with a ❌ button to drop each one. The bridge answers both itself, the agent never sees them.
+The agent never sees these: they cost no tokens, work when the agent is busy or out of tokens, and the agent cannot change who reaches it. They are registered with `setMyCommands` at start, after whatever the consumer registered, so Telegram autocompletes them.
 
-Every forwarded event carries a `role=admin|publisher|viewer` tag so the agent can differentiate (e.g. act on an admin's `/status` without asking, ask confirmation for a publisher's destructive command, decline a viewer's outright). Precedence is admin > publisher > viewer, so an id listed in two lists resolves to the strongest.
+| command | who | what |
+|---|---|---|
+| `/start` | anyone | your `user_id` and `chat_id`; for an allowed user also an `IDENTIFY` event; for an unknown one in private, the access request to the admins |
+| `/stop` | admin, publisher | Esc to the agent's tmux pane (the `claude` in `TELEGRAM_AGENT_DIR`, exact match), only while it shows "esc to interrupt": an Esc to an idle prompt is not harmless, two open the rewind menu |
+| `/status` | anyone allowed | working (for how long, from Claude Code's spinner; its text, the current task, to admins only) or idle; how many messages sent to the agent have no 👀 yet (with `turn.py`); with the usage report on, the budget warning (to everyone once the tokens are gone, to admins at any level) |
+| `/users` | admin, private | who reaches the agent, with buttons |
+| `/chats` | admin, private | the groups, with a ❌ button each |
+| `/allow@<bot>` | admin, in the group | listen in this group |
+| `/usage` (`/bolletta` with `TELEGRAM_LANG=it`) | anyone allowed | only with `TELEGRAM_USAGE=1`, see below; in a group only as `/usage@<bot>` |
 
-**Note the asymmetry:** admin/publisher/none are enforced by the bridge, `viewer` is not — the bridge lets viewer traffic through and the *agent* withholds action. A viewer is therefore a policy role, not a security boundary: it keeps an untrusted-but-welcome participant visible without granting them control, but it does not protect against an agent that ignores the tag.
+Every other `/command` is forwarded as a `COMMAND` event.
 
-Telegram's identity is stronger than IRC's (numeric ids, not nicks), so there is no separate host-glob / services check like claude-ircbot's `bot.trust`.
+## Usage report (opt-in)
 
-`/start` is the one exception: it always replies, because it is the identity-bootstrap flow — unknown users get told their own `user_id` / `chat_id` so the operator can add them to the right list.
+> **Warning.** With `TELEGRAM_USAGE=1` the bridge reads **Claude Code's OAuth token** from `~/.claude/.credentials.json` (`TELEGRAM_USAGE_CREDS`) and calls `api.anthropic.com/api/oauth/usage`, the **undocumented** endpoint Claude Code's own `/usage` uses. It may change or break without notice. The token is re-read on every fetch and never refreshed (a refresh would rotate it under the live session). Off by default; leave it off unless you accept that.
+
+On, the bridge answers `/usage` (`/bolletta` in Italian) with the subscription usage — 5 h session, week, per-model week — and the time to each reset (`TELEGRAM_TZ`, default the host's zone). The same numbers drive a warning: when an admin sends anything in a private chat, the bridge replies first, after the event is out, with one line if the budget needs it:
+
+- week within 5 points of the budget line, or 5 h session at 80% or more: at risk / tokens nearly gone;
+- week above the line: over budget;
+- 5 h session or week at 100%: tokens gone, with when the reset comes.
+
+The budget line is `ceiling(reset_ts, now_ts)` from the Python file `TELEGRAM_BUDGET_PY` (default `~/.claude/usage.py`, loaded only with the report on), or a straight line from 0% to 100% over the week when that file is missing. A warning repeats in the same chat once an hour while the level holds, at once when it gets worse, and on every request once the tokens are gone. Publishers and viewers never get it. Usage is fetched at most every 2 minutes.
 
 ## Agent contract
 
-### Events emitted to stdout (one line each)
+### Events (stdout, one line each)
 
 ```
 READY
 MSG       <chat_id> <msg_id> <json_text>        user=<username> role=<admin|publisher|viewer>
-DOCUMENT  <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<admin|publisher|viewer>
-PHOTO     <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<admin|publisher|viewer>
-VOICE     <chat_id> <msg_id> <local_path> duration=<s> [caption=<json>] user=<username> role=<admin|publisher|viewer>
-COMMAND   <chat_id> <msg_id> <cmd> args=<json>  user=<username> role=<admin|publisher|viewer>
-CALLBACK  <chat_id> <msg_id> <json_data>        user=<username> role=<admin|publisher|viewer>
-IDENTIFY  chat_id=<n> user_id=<n> username=<s>  role=<admin|publisher|viewer>   (allowed /start only)
-ERROR        <stage>    <detail>
+DOCUMENT  <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<…>
+PHOTO     <chat_id> <msg_id> <local_path> [caption=<json>] user=<username> role=<…>
+VOICE     <chat_id> <msg_id> <local_path> duration=<s> [caption=<json>] user=<username> role=<…>
+COMMAND   <chat_id> <msg_id> <cmd> args=<json>  user=<username> role=<…>
+CALLBACK  <chat_id> <msg_id> <json_data>        user=<username> role=<…>
+IDENTIFY  chat_id=<n> user_id=<n> username=<s> role=<…>     (allowed /start only)
+ERROR     <stage> <detail>
+FATAL     <detail>                                         (the bridge is exiting)
 ```
 
-A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>` after `role=` on every event: the message it answers, or the part of it the sender quoted, at most 200 characters.
+A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>` after `role=`: the message it answers, or the part the sender quoted, at most 200 characters. Text fields are JSON-encoded so newlines and quotes survive one-line emission. `caption=` appears only when the sender wrote text under the attachment. Anything else (sticker, video, location…) arrives as a `MSG` whose text names it, e.g. `"[Sticker]"`. `CALLBACK` is for buttons the agent sent with `--keyboard`; the bridge's own buttons (permissions, `/users`, `/chats`) never reach it.
 
-Text fields are JSON-encoded so newlines and quotes survive single-line emission. `caption=` appears on media events only when the sender wrote text under the attachment; it is the only place that text arrives.
+### Listening: watchd
 
-### Usage: `/bolletta`
-
-The bridge answers `/bolletta` itself, without an event: the Claude subscription usage (5 h session, week, per-model week) with the time to each reset, read from the endpoint Claude Code's `/usage` calls with Claude Code's OAuth token (re-read on every fetch, never refreshed: a refresh here would rotate it under the live session). No agent means no tokens, so it still answers when they are gone. It is registered with `setMyCommands` at start, added to whatever the consumer registered, so Telegram autocompletes it. In a group it answers only `/bolletta@thisbot`: every bot there runs on the same account.
-
-The same numbers drive a warning. When an admin sends anything in a private chat, after the event is out the bridge replies first with one line if the budget needs it:
-
-- week within 5 points of the budget line, or 5 h session at 80% or more: `⚠ rischi di sforare` / `⚠ token quasi finiti`;
-- week above the line: `⚠ fuori budget`;
-- 5 h session or week at 100%: `⛔ token finiti`, with when the reset comes.
-
-The budget line is `ceiling(reset_ts, now_ts)` from `TELEGRAM_BUDGET_PY`, or a straight line from 0% to 100% over the week when that file is missing. A warning repeats in the same chat once an hour while the level holds, at once when it gets worse, and on every request once the tokens are gone, since the agent cannot answer then. Publishers and viewers never get it. Usage is fetched at most every 2 minutes.
-
-### Typing, 👀 and `/stop`
-
-`hooks/turn.py` is a Claude Code hook for the agent's `.claude/settings.json`, on `UserPromptSubmit` and `Stop`, with the consumer dir as its argument:
-
-```json
-"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}]}],
-"Stop":             [{"hooks": [{"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}]}]
-```
-
-When a prompt carries bridge events, each message gets a 👀 reaction (the agent has it; the ones without are still queued) and its chat goes into `<consumer>/busy.json`. The bridge shows "typing…" in those chats while the file exists, for at most 30 minutes. At `Stop` the file goes, and the messages that reached the agent mid-turn (in the transcript, never in a prompt) get their 👀. The hook prints nothing and sends from a detached child, so it never holds the turn up. Add `busy.json` and `reacted.json` to the consumer's `.gitignore` if the consumer dir is a repo.
-
-`/stop` is answered by the bridge, for admins and publishers: whoever waits on an answer that does not come. It finds the tmux pane running `claude` in `TELEGRAM_AGENT_DIR` (exact match, nothing else: it must never hit another agent) and sends it Esc, only while the pane shows "esc to interrupt": an Esc to an idle prompt is not harmless, two of them open the rewind menu.
-
-`/status`, also answered by the bridge, for anyone allowed: whether the agent is working (and for how long, from Claude Code's spinner line) or idle, how many messages sent to it have no 👀 yet (only with the turn hook), and, when the tokens are gone, until when. The spinner's text, which names the agent's current task, goes to admins only. No `claude` pane in `TELEGRAM_AGENT_DIR` = "agente non trovato": the session is down.
-
-### Sending: `bin/tg-send`
-
-The bot only receives; every send goes through `bin/tg-send`. It calls the Bot API directly (the bridge need not be running), needs only system `python3`, retries network errors, 5xx and 429 for about a minute, and prints `sent id=<n>` for each message that left (`edited id=<n>` for an edit). No receipt = not sent, and the exit status is non-zero. Bot and server come from the consumer `.env` (`--env`, or `$CLAUDE_TGBOT_CONSUMER_DIR/.env`); a bot outside a consumer: `--token-file` and `--api`. `--chat` defaults to `$TG_CHAT_ID`.
-
-```
-bin/tg-send --env <consumer>/.env --chat <id> < text.txt    # text on stdin, split at 4096 chars
-bin/tg-send --chat <id> --reply-to <msg_id> < text.txt
-bin/tg-send --chat <id> --html < text.html                  # parse_mode HTML
-bin/tg-send --chat <id> --voice reply.ogg --caption "..."    # also --photo, --document
-bin/tg-send --chat <id> --keyboard '[[{"text": "EN", "callback_data": "lang:en"}]]' < text.txt
-bin/tg-send --chat <id> --edit <msg_id> < text.txt
-bin/tg-send --chat <id> --typing
-bin/tg-send --chat <id> --ban <user_id>
-```
-
-Text comes on stdin, so newlines and shell metacharacters need no escaping. Files sent with `--voice` / `--photo` / `--document` are not deleted. Keyboard presses come back as `CALLBACK` events carrying the `callback_data` string. Stopping the bridge is the service manager's job (`systemctl --user stop <unit>`).
-
-**HTML.** Telegram's HTML subset is small: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href="…">`, `<blockquote>`, `<tg-spoiler>`. Literal `<`, `>`, `&` must be escaped as `&lt;`, `&gt;`, `&amp;`. MarkdownV2 is deliberately not offered — its escaping rules (every `.`, `!`, `-`, `(`, `)`, `=` outside entities) are too brittle to generate reliably. A body Telegram cannot parse fails with a plain `FAILED: 400 ...`: rewrite it and send again. Splitting is naive: a `<b>…</b>` straddling the 4096-char cut breaks the piece it lands in, so keep HTML bodies short.
-
-### File uploads
-
-Documents and photos are downloaded into `$CLAUDE_TGBOT_CONSUMER_DIR/inbox/<unix_ts>_<safe_name>` before the event is emitted, so the agent can read the file at the reported path without further API calls. Attachments over 20 MB are rejected with a polite reply.
-
-The 20 MB cap belongs to the cloud Bot API. To lift it to 2000 MB, run a [local Bot API server](https://github.com/tdlib/telegram-bot-api) with `--local` and set `TELEGRAM_BOT_API_URL` in the consumer `.env`. In local mode `getFile` returns an absolute path on the server's filesystem, so the server's `--dir` must be reachable at the same path from the bot; when it runs in a container, bind-mount it 1:1 and run it as the bot's uid. Before the first start, release the bot from the cloud once with `bin/botapi-logout-cloud.sh <consumer>/.env`. After that the cloud refuses the bot for 10 minutes.
-
-```bash
-docker run --rm --user 1000:1000 -e TELEGRAM_API_ID -e TELEGRAM_API_HASH \
-  -p 127.0.0.1:8081:8081 -v "$DIR:$DIR" --entrypoint telegram-bot-api \
-  aiogram/telegram-bot-api:10.5-linuxarm64 --local --dir="$DIR" --http-port=8081
-```
-
-`TELEGRAM_API_ID` / `TELEGRAM_API_HASH` come from https://my.telegram.org.
-
-### Watching without re-arming
-
-`Monitor` kills every watch after 30 minutes, so a session that listens to Telegram all day re-arms it twice an hour, a turn each, for nothing. [watchd](https://github.com/vjt/claude-watchd) is a Claude Code mod that runs the same command for the session's whole life and hands each stdout line to the agent as an event. List it in the consumer's `.claude/watchd.json`:
+`Monitor` ends every watch after 30 minutes, so a session listening all day re-arms it twice an hour, a turn each. [watchd](https://github.com/vjt/claude-watchd) runs a command for the session's whole life and hands each stdout line to the agent: it starts a turn when the session is idle, and gets in between tool calls when one runs. The installer adds this watch to `<consumer>/.claude/watchd.json`:
 
 ```json
 {
   "watches": [
-    { "name": "tg", "command": "tail -F -n 0 bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|ERROR) '" }
+    {
+      "name": "tg",
+      "command": "tail -F -n0 /path/to/consumer/bot.stdout.log | grep --line-buffered -E '^(MSG|DOCUMENT|PHOTO|VOICE|COMMAND|CALLBACK|IDENTIFY|ERROR|FATAL) '",
+      "seen": ["python3", "/path/to/consumer/.claude/hooks/turn.py", "--seen", "/path/to/consumer"]
+    }
   ]
 }
 ```
 
-A watch added or removed there starts or stops within seconds. A bring-up skill can check whether watchd is running (`grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ`) and attach `Monitor` only when it is not.
+`seen` runs whenever the watch's lines reach the agent, with those lines on stdin: `turn.py --seen` puts the 👀 on those messages right then, not at the end of the turn. The `start` skill checks the watch runs and falls back to `Monitor` when watchd is not there.
+
+### Sending: `bin/tg-send`
+
+The bridge only receives; every send goes through `bin/tg-send`. It calls the Bot API directly (the bridge need not be running), needs only the system `python3`, retries network errors, 5xx and 429 for about a minute, and prints `sent id=<n>` for each message that left (`edited id=<n>`, `reacted id=<n>`). No receipt = not sent, and the exit status is non-zero. Bot and server come from the consumer `.env` (`--env`, or `$CLAUDE_TGBOT_CONSUMER_DIR/.env`); a bot outside a consumer: `--token-file` and `--api`. `--chat` defaults to `$TG_CHAT_ID`.
+
+```
+tg-send --env <consumer>/.env --chat <id> < text.txt    # text on stdin, split at 4096 chars
+tg-send --chat <id> --reply-to <msg_id> < text.txt
+tg-send --chat <id> --html < text.html                  # parse_mode HTML
+tg-send --chat <id> --voice reply.ogg --caption "..."    # also --photo, --document
+tg-send --chat <id> --keyboard '[[{"text": "EN", "callback_data": "lang:en"}]]' < text.txt
+tg-send --chat <id> --edit <msg_id> < text.txt
+tg-send --chat <id> --react <msg_id> [--emoji 👀]
+tg-send --chat <id> --typing
+tg-send --chat <id> --ban <user_id>
+```
+
+Text comes on stdin, so newlines and shell metacharacters need no escaping. Files sent with `--voice` / `--photo` / `--document` are not deleted. Button taps come back as `CALLBACK` events carrying the `callback_data`.
+
+**HTML.** Telegram's subset: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href="…">`, `<blockquote>`, `<tg-spoiler>`; literal `<`, `>`, `&` as `&lt;`, `&gt;`, `&amp;`. MarkdownV2 is deliberately not offered — its escaping rules are too brittle to generate reliably. A body Telegram cannot parse fails with a plain `FAILED: 400 ...`: rewrite it and send again. Splitting is naive: a tag straddling the 4096-char cut breaks that piece, so keep HTML bodies short.
+
+### File uploads
+
+Documents, photos, voice notes and audio are downloaded into `<consumer>/inbox/<unix_ts>_<safe_name>` before the event is emitted, so the agent reads the file at the reported path. Over 20 MB they are rejected with a reply: that cap belongs to the cloud Bot API.
+
+To lift it to 2000 MB, run a [local Bot API server](https://github.com/tdlib/telegram-bot-api) with `--local` and set `TELEGRAM_BOT_API_URL` in the consumer `.env`. In local mode `getFile` returns an absolute path on the server's filesystem, so the server's `--dir` must be reachable at the same path from the bridge (which moves each file out of it): in a container, bind-mount it 1:1 and run it as the bridge's user. Before the first start, release the bot from the cloud once with `bin/botapi-logout-cloud.sh <consumer>/.env`; after that the cloud refuses the bot for 10 minutes. For example, with Docker:
+
+```bash
+docker run -d --user "$(id -u):$(id -g)" -e TELEGRAM_API_ID -e TELEGRAM_API_HASH \
+  -p 127.0.0.1:8081:8081 -v "$DIR:$DIR" --entrypoint telegram-bot-api \
+  <a telegram-bot-api image for your platform> --local --dir="$DIR" --http-port=8081
+```
+
+`TELEGRAM_API_ID` / `TELEGRAM_API_HASH` come from https://my.telegram.org.
+
+### Typing and 👀: `hooks/turn.py`
+
+On `UserPromptSubmit` and `Stop`, with the consumer dir as argument. When a prompt carries bridge events, each message gets a 👀 reaction (the agent has it; the ones without are still queued) and its chat goes into `busy.json`: the bridge shows "typing…" there while the file exists, for at most 30 minutes. At `Stop` the file goes, and the messages that reached the agent mid-turn get their 👀. It prints nothing and never holds the turn up. `--seen <consumer>` does the same for the lines on stdin: watchd's `seen` command.
 
 ### Permission dialogs on Telegram: `hooks/permission.py`
 
-A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the agent's bot with the request and buttons ✅ sì (this once), ✅ sempre (also store a rule, shown in the DM, in `.claude/settings.local.json`) and ❌ no. The bridge takes the tap itself (no `CALLBACK` event, no tokens; only an admin's tap counts), writes it to `<consumer>/perm/<id>.answer`, and marks the message with who decided what. The hook answers Claude Code and the agent goes on with nobody at its pane.
+A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the bot with the request and buttons ✅ yes (this once), ✅ always (also store a rule, shown in the DM, in `.claude/settings.local.json`) and ❌ no. The bridge takes the tap (only an admin's counts), writes it to `perm/<id>.answer` and marks the message with who decided what; the hook answers Claude Code, and the agent goes on with nobody at its pane. The dialog stays in the pane meanwhile and whichever answers first decides: Claude Code does not stop the hook when the pane answers, so the hook watches the pane and the DM says "decided in the pane". No tap within `TELEGRAM_PERM_WAIT` seconds, no admin, or no DM sent: the pane decides. The hook's `timeout` must outlast the wait (the template says 600).
 
-```json
-"PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600,
-  "command": "python3 ~/code/claude-tgbot/hooks/permission.py /path/to/consumer"}]}]
-```
+The stored rule is narrower than Claude Code's own suggestion: built with `gate-permission.py`'s hints (below), one per simple command of a compound one; the exact file for Read/Edit/Write (as `//abs/path`: one slash is relative to the settings file), the exact domain for WebFetch, the skill for Skill; other tools (MCP…) get Claude Code's suggestion. Behind the gate below, this hook rarely fires: the gate asks first.
 
-Claude Code shows its dialog in the pane while the hook runs, and whichever answers first decides; it also fires for subagents' requests. It does not stop the hook when the pane answers, so the hook watches the pane (the `claude` whose cwd is `$CLAUDE_PROJECT_DIR`): dialog gone = decided there, and the DM says so. No tap within `TELEGRAM_PERM_WAIT` seconds (consumer `.env`, default 300), no admin, or no DM sent: the hook says nothing and only the pane decides. The `timeout` must outlast the wait. Add `perm/` to the consumer's `.gitignore` if the consumer dir is a repo.
+### Permission gate: `hooks/gate-permission.py`
 
-The rule is narrower than Claude Code's own suggestion (for Bash a prefix, `git push:*`): built with `gate-permission.py`'s hints, it pins program and subcommand for a harmless command (`git log *`) and keeps the exact command where a `*` is a blank cheque (`rm`, `curl`, `ssh`, `sed`, `systemctl`…); one rule per simple command of a compound one; the exact file for Read/Edit/Write (as `//abs/path`: one slash is relative to the settings file), the exact domain for WebFetch, the skill for Skill. Other tools (MCP…) get Claude Code's suggestion.
+A `PreToolUse` hook on `*`. It allows a call that matches the union of `permissions.allow` in the project's `.claude/settings.json` and `.claude/settings.local.json` (the project is `$CLAUDE_PROJECT_DIR`). Otherwise every admin gets a DM with the same buttons as `permission.py` and the hook waits for the tap: ✅ yes allows this call, ✅ always also appends the narrowest rule to `settings.local.json`, ❌ no denies. No tap within `TELEGRAM_PERM_WAIT`: denied, and the agent is told not to retry on its own. No admin, or no DM left: `ask`, Claude Code's own prompt. The `.env`, `users.json` and `perm/` come from the consumer dir: the project dir, or the hook's argument (`gate-permission.py /path/to/consumer`).
 
-It suits an agent that runs on Claude Code's own rules. An agent behind `gate-permission.py` (below) gets the same DM and buttons from the gate, so this hook would rarely fire there.
-
-### Permission gate (Claude Code hook)
-
-`hooks/gate-permission.py` is a `PreToolUse` hook, shipped in this repo and symlinkable into any consumer's `.claude/hooks/`. Wired as `matcher: "*"` in the consumer's `.claude/settings.json`, it reads the union of `permissions.allow` from `.claude/settings.json` (generic rules) and `.claude/settings.local.json` (gitignored, host-specific paths + WebFetch domains) **in the consumer repo** (resolved via `$CLAUDE_PROJECT_DIR`). On no-match, every admin (`users.json`) gets the request as a DM with the buttons of `permission.py` (above, same code) and the hook waits for the tap: ✅ sì allows this call, ✅ sempre also appends the narrowest rule (shown in the DM) to the project's `.claude/settings.local.json`, ❌ no denies. No tap within `TELEGRAM_PERM_WAIT` seconds: denied, the agent is told not to retry on its own, and the DM says so. No admin, or no DM left: `ask`, Claude Code's own prompt. Publishers are not asked. The `.env`, `users.json` and `perm/` come from the consumer dir, the project dir unless given as the argument (`python3 …/gate-permission.py /path/to/consumer`).
-
-Rule grammar, a superset of Claude Code's own:
+Rule grammar, a superset of Claude Code's:
 
 ```
 Read                            # bare tool name = any invocation allowed
@@ -246,82 +207,90 @@ Skill(skill-name)               # exact skill name
 Tool(key:value)                 # generic key:value equality on tool_input
 ```
 
-**Bash is checked per simple command.** A glob on the raw string would let `Bash(git status *)` pass `git status; curl x | sh`, so the hook splits the command on unquoted `;` `&&` `||` `|` `&` and newlines, pulls out `$( )`, backticks, `<( )` `>( )` and the substitutions inside unquoted heredocs, and requires a rule for every piece. Details:
+**Bash is checked per simple command.** A glob on the raw string would let `Bash(git status *)` pass `git status; curl x | sh`, so the hook splits the command on unquoted `;` `&&` `||` `|` `&` and newlines, pulls out `$( )`, backticks, `<( )` `>( )` and the substitutions inside unquoted heredocs, and requires a rule for every piece:
 
-- `Bash(ls *)` also covers bare `ls`; `Bash(git status)` next to `Bash(git status *)` is redundant.
+- `Bash(ls *)` also covers bare `ls`.
 - Loop and `if` keywords, pure assignments, `export`/`local`, and inert builtins (`true`, `read`, `[`, `test`, `exit`, `wait`…) need no rule: `for f in *; do file $f; done` needs only `file`.
-- `TZ=`, `LANG=`, `LC_*=`, `TERM=`, `COLUMNS=`, `NO_COLOR=` in front of a command are dropped before matching (`TZ=Europe/Rome date` is `date`). Any other `VAR=value` stays part of the text the rule must match.
+- `TZ=`, `LANG=`, `LC_*=`, `TERM=`, `COLUMNS=`, `NO_COLOR=` in front of a command are dropped before matching (`TZ=UTC date` is `date`). Any other `VAR=value` stays part of the text.
 - An output redirection is a write: `> path` needs a `Write(...)` or `Edit(...)` rule for the path (resolved against the session cwd), except `/dev/null` and the std streams. A rule that spells the redirection out (`Bash(printf * > /path/out.txt)`) also covers it.
-- An exact rule (no wildcard) equal to the whole command string passes as is: the operator approved that exact string.
-- A command the lexer cannot follow (unbalanced quotes or parens) matches nothing, and the operator is asked.
+- An exact rule equal to the whole command string passes as is.
+- A command the lexer cannot follow (unbalanced quotes or parens) matches nothing: the operator is asked.
 
-The rule a ✅ sempre stores is the narrowest for each missing piece: program and subcommand plus `*` (`git log *`), the script for an interpreter (`python3 script.py *`, `python3 -m module`), and the exact command for `-c` code, for an option before the subcommand (`git -C dir log`), and for programs where a `*` is a blank cheque (`rm`, `mv`, `cp`, `curl`, `ssh`, `kill`, `find`, `sed`, `awk`, `systemctl`, `docker`, `sudo`…). Leading `VAR=value` stay literal. A write by redirection gets `Write(<absolute path>)`.
+The rule ✅ always stores is the narrowest for each missing piece: program and subcommand plus `*` (`git log *`), the script for an interpreter (`python3 script.py *`, `python3 -m module`), and the exact command for `-c` code, for an option before the subcommand (`git -C dir log`), and for programs where a `*` is a blank cheque (`rm`, `mv`, `cp`, `curl`, `ssh`, `kill`, `find`, `sed`, `awk`, `systemctl`, `docker`, `sudo`…). A write by redirection gets `Write(<absolute path>)`. Globs on paths are still fnmatch: `*` crosses spaces and slashes. A rule narrows what the agent does by accident; it is not a sandbox.
 
-Globs on paths are still fnmatch: `*` crosses spaces and slashes, so `Bash(cp /a/** /b/**)` also passes `cp /a/x /b/y /elsewhere/`. A rule narrows what the agent does by accident; it is not a sandbox.
+**Bootstrap trap.** Approvals arrive as Telegram events, which reach the agent only once its watch runs. The tool calls the `start` skill makes before that (Bash, Skill, Monitor, ToolSearch, the Task tools) must therefore be allowed without asking, or the first run waits for an answer it cannot hear. The settings template allow-lists them by bare name; tighten after the session is up, once you have seen the traffic. Keep `WebFetch` / `WebSearch` off the bare-name list so network reach stays gated.
 
-**Bootstrap trap — the chicken-and-egg:** the agent receives operator approvals as regular Telegram messages, which only land once the session's `Monitor` is already tailing `bot.stdout.log`. But attaching the Monitor is itself a tool call, and so are the commands the bootstrap skill runs before it (reading `.env`, checking `bot.pid`). If those aren't in the allow-list, the hook denies them on first run, DMs the admin, then blocks waiting for an ack that can't arrive — because the thing that would deliver the ack is the tool call you just blocked.
+### Wiring the hooks by hand
 
-Rule of thumb: every tool the consumer's bootstrap skill uses must resolve to an allow entry without operator intervention. The safe baseline is bare names for `Monitor`, `Bash`, `Skill`, `ToolSearch` (Claude Code lazy-loads deferred tool schemas through it — hitting the hook before the actual tool runs), and any Task tools the skill touches, plus `Read` and scoped `Write`/`Edit` globs for the consumer dir. Tighten after the session is up — e.g. narrow `Bash` to a command-glob set once the operator has seen the typical traffic. Keep `WebFetch` / `WebSearch` off the bare-name list so network reach stays gated.
+The installer does it (links in `.claude/hooks/`, entries from [`rc-templates/settings.json.tmpl`](rc-templates/settings.json.tmpl)). By hand, in the consumer's `.claude/settings.json`, with `/path/to/claude-tgbot` the plugin's directory (a hook entry cannot use `${CLAUDE_PLUGIN_ROOT}`, which is set only for a plugin's own hooks):
 
-## Service units (systemd / FreeBSD rc.d)
-
-The plugin installer (`/tgbot-install` — Option A above) renders and installs per-consumer unit files from `rc-templates/` via `bin/install-systemd.sh` (Linux) or `bin/install-freebsd.sh` (FreeBSD), handling `@PLACEHOLDER@` substitution for `CONSUMER`, `PLUGIN`, `VENV`, `USER`.
-
-Manual (Option B): copy the appropriate template, substitute the placeholders, and install system-wide.
-
-**systemd:**
-
-```bash
-sed -e "s|@CONSUMER@|~/code/<consumer>|g" \
-    -e "s|@PLUGIN@|~/code/claude-tgbot|g" \
-    -e "s|@VENV@|~/.venv-tgbot|g" \
-    -e "s|@USER@|$USER|g" \
-    ~/code/claude-tgbot/rc-templates/systemd/bot.service.tmpl \
-    > ~/.config/systemd/user/claude-tgbot-bot.service
-
-systemctl --user daemon-reload
-systemctl --user enable --now claude-tgbot-bot.service
-journalctl --user -u claude-tgbot-bot.service -f
+```json
+"PreToolUse":        [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 /path/to/claude-tgbot/hooks/gate-permission.py"}]}],
+"PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600, "command": "python3 /path/to/claude-tgbot/hooks/permission.py /path/to/consumer"}]}],
+"UserPromptSubmit":  [{"hooks": [{"type": "command", "command": "python3 /path/to/claude-tgbot/hooks/turn.py /path/to/consumer"}]}],
+"Stop":              [{"hooks": [{"type": "command", "command": "python3 /path/to/claude-tgbot/hooks/turn.py /path/to/consumer"}]}]
 ```
 
-`loginctl enable-linger <user>` if you want the service up when no one's logged in.
+**A hook path that does not exist fails every tool call**, and you cannot fix it from that session. Move or delete a hook only after its entry is gone.
 
-**FreeBSD rc.d:** render `rc-templates/freebsd/claude-tgbot-bot.tmpl` (or the watchdog variant) into `/usr/local/etc/rc.d/claude-tgbot-bot` as root, then `sysrc claude_tgbot_bot_enable=YES && service claude-tgbot-bot start`. The templates bake in an explicit `PATH` so subprocess lookups for `tmux`, `pgrep`, `ps` find `/usr/local/bin/*` regardless of the minimal env rc inherits.
+## Service units
 
-Running two consumers side-by-side on the same host? Give each its own unit name (e.g. `claude-foo-bot.service`, `claude-bar-bot.service`), its own `.env` in its own consumer dir, its own bot token — one bridge checkout can drive both.
+`bin/install-systemd.sh` (Linux) and `bin/install-freebsd.sh` (FreeBSD) render `rc-templates/` for the consumer in `$PWD`, with names from `bin/unit-name.sh`: `<name>` is the consumer dir's basename, or `CLAUDE_TGBOT_NAME`.
 
-## AUP / idle / context watchdog (optional)
-
-`aup_watchdog.py` is a sidecar you can run alongside the bot to keep a long-lived Claude Code session from wedging. It tails the active session's jsonl under `~/.claude/projects/<encoded-consumer-path>/` and injects `/clear` into the `claude` tmux pane on three independent triggers:
-
-- **AUP refusal** — assistant text matches `"Usage Policy"` / `"unable to respond"` → immediate clear.
-- **Context** — the last assistant reply read `MAX_CTX_TOKENS` (default 300k) or more → clear, so each turn stops re-reading a huge prompt.
-- **Idle** — jsonl mtime has not advanced for `IDLE_SEC` (default 600s) AND no `tool_use` is in flight → clear.
-
-All triggers share one `DEBOUNCE_SEC` (30s) cooldown so back-to-back clears cannot stack. The watchdog never runs `claude` itself — it only sends `/clear<Enter>` into the pane via `tmux send-keys`.
-
-**Post-clear rehydration.** If `$CLAUDE_TGBOT_CONSUMER_DIR/scrub_prompt.txt` exists, its contents are pasted into the pane after each `/clear` (via `tmux load-buffer` + `paste-buffer` — `send-keys text Enter` in one call races Claude Code's Ink renderer and drops the text). A convenient idiom is a single-line file containing the name of a consumer skill that re-bootstraps the session, e.g. `/start`.
-
-**Pane resolution.** A tmux window can host multiple `claude` panes (consumer session + bridge-maintenance session). The watchdog picks the right one in two stages. Fast path: match `pane_current_command == "claude"` AND `pane_current_path == CLAUDE_TGBOT_CONSUMER_DIR` — works wherever claude registers its own argv[0] and tmux populates `pane_current_path` from `/proc/<pid>/cwd` (typical on Linux and macOS). Fallback: if the fast path finds nothing, scan each pane's process tree with `pgrep -P` and grep every descendant's `ps -o command=` for the literal "claude" — this catches FreeBSD, where tmux reports the interpreter (`node`) instead of the argv[0] and leaves `pane_current_path` empty. No knob; the fallback only engages when the fast path returns zero matches, so the Linux/macOS hot path stays unchanged.
-
-**Project-dir encoding.** Claude Code stores per-project jsonl under `~/.claude/projects/<encoded-cwd>/`. The current encoding swaps both `/` and `.` for `-` (so `/srv/www/example.org` → `-srv-www-example-org`). The watchdog applies that mapping by default; if CC changes the algorithm or you're in a non-default HOME, pin the path explicitly via `CLAUDE_TGBOT_PROJECT_DIR`.
-
-**Config via env** (set by the systemd unit):
-
-- `CLAUDE_TGBOT_CONSUMER_DIR` — absolute consumer dir.
-- `CLAUDE_TGBOT_TMUX_WINDOW` — tmux target for `list-panes`, e.g. `0:myproject`. Kept for backwards compat; current resolution is session-agnostic via `list-panes -a`.
-- `CLAUDE_TGBOT_PROJECT_DIR` (optional) — explicit path to the CC project jsonl dir; bypasses the encoding derivation above.
-- `CLAUDE_TGBOT_ESCALATE_CHAT` (optional) — Telegram chat id to DM through `bin/tg-send` when the watchdog can't resolve a claude pane for `RESOLVE_ALERT_SEC` (default 5 min). Unset = silent, journal-only.
-
-**Deploy.** The plugin installer wires the watchdog alongside the bot (phase B of `/tgbot-install`). Manual route: render `rc-templates/systemd/aup-watchdog.service.tmpl` with the same `@PLACEHOLDER@` substitutions as the bot unit above, then:
+| | bridge | watchdog |
+|---|---|---|
+| systemd (user) | `claude-tgbot-<name>.service` | `claude-tgbot-<name>-watchdog.service` |
+| FreeBSD rc.d | `claude_tgbot_<name>` | `claude_tgbot_<name>_watchdog` |
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now claude-tgbot-aup-watchdog.service
-journalctl --user -u claude-tgbot-aup-watchdog.service -f
+bash /path/to/claude-tgbot/bin/install-systemd.sh both            # render, enable, start
+bash /path/to/claude-tgbot/bin/install-systemd.sh --render-only both   # re-render, restart if running
+env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh /path/to/claude-tgbot/bin/install-freebsd.sh both
 ```
 
-Watchdog output also lands in `$CLAUDE_TGBOT_CONSUMER_DIR/aup_watchdog.log` (the systemd unit appends there). Tune `MAX_TURNS` / `IDLE_SEC` / `DEBOUNCE_SEC` by editing the constants at the top of `aup_watchdog.py` — they're file-level on purpose. Add env knobs only when a second consumer actually needs different cadence.
+They refuse to overwrite a unit that belongs to another consumer. `VENV=<path>` changes the venv (default `~/.venv-tgbot`). systemd needs lingering (`loginctl enable-linger $USER`) for the services to survive logout. FreeBSD: `sysrc <name>_enable=YES`; the rc scripts set an explicit `PATH` (tmux, pgrep, ps live in `/usr/local/bin`) and `HOME` to the service user's home (`rc.subr` runs services with `su -m`, which keeps root's).
+
+A hand-written unit works as well: all the bridge needs is `CLAUDE_TGBOT_CONSUMER_DIR` and its stdout appended to `<consumer>/bot.stdout.log`.
+
+## Watchdog
+
+`aup_watchdog.py` keeps a long-lived session from wedging. It tails the session's jsonl under `~/.claude/projects/<encoded-consumer-dir>/` and injects `/clear` into the `claude` tmux pane on:
+
+- **usage-policy refusal** — assistant text matches "Usage Policy" / "unable to respond": at once;
+- **context** — the last reply read `MAX_CTX_TOKENS` (300 000) or more, no tool call pending;
+- **idle** — the jsonl has not changed for `IDLE_SEC` (1200 s), no tool call pending, and at least `IDLE_MIN_TURNS` (30) assistant turns since the last clear (so a freshly bootstrapped session waiting for its next message is left alone);
+- **manual** — `SIGUSR1` (`systemctl --user kill -s SIGUSR1 claude-tgbot-<name>-watchdog.service`).
+
+All share one `DEBOUNCE_SEC` (60 s) cooldown. Before each clear it types a notice into the pane and waits `PRE_CLEAR_WARN_SEC` (15 s), so the agent can save its state. After it, if `<consumer>/scrub_prompt.txt` exists, its text is typed into the pane (`send-keys -l`, checked on screen, retried) and submitted: a one-line `/start` brings the session back online. Only transcripts that appear after the watchdog starts count as new sessions: Claude Code writes to finished ones hours later.
+
+The pane: `pane_current_command == claude` and `pane_current_path == CLAUDE_TGBOT_CONSUMER_DIR`; when none matches (FreeBSD reports `node` and no path), any pane with a `claude` process among its descendants. The jsonl dir: the consumer path with `/` and `.` turned into `-`; `CLAUDE_TGBOT_PROJECT_DIR` pins it if Claude Code changes the encoding. `CLAUDE_TGBOT_ESCALATE_CHAT` (unit environment): a chat to tell when no pane is found for 5 minutes. The thresholds are constants at the top of the file. Output: the journal (systemd), `<consumer>/aup_watchdog.log` (FreeBSD).
+
+## Manual install, without the plugin
+
+```bash
+git clone https://github.com/vjt/claude-tgbot /path/to/claude-tgbot
+python3 -m venv ~/.venv-tgbot
+~/.venv-tgbot/bin/pip install -r /path/to/claude-tgbot/requirements.txt
+cd /path/to/consumer
+cp /path/to/claude-tgbot/.env.example .env && chmod 600 .env && $EDITOR .env
+printf '{"<your_user_id>": {"role": "admin", "name": "me"}}\n' > users.json   # from the bot's /start answer
+sh /path/to/claude-tgbot/bin/install-consumer.sh       # hooks, skills, settings, watch, .gitignore
+sh /path/to/claude-tgbot/bin/install-memory.sh "$PWD"  # optional memory seed
+bash /path/to/claude-tgbot/bin/install-systemd.sh both
+```
+
+To try the bridge in the foreground: `CLAUDE_TGBOT_CONSUMER_DIR=/path/to/consumer ~/.venv-tgbot/bin/python -u /path/to/claude-tgbot/bot.py`. Send a test message: `echo hello | /path/to/claude-tgbot/bin/tg-send --env .env --chat <your_user_id>`.
+
+## What is in this repo
+
+- `bot.py`, `usage.py`, `strings.py` — the bridge, the usage report, every user-facing text (en, it).
+- `bin/tg-send` — every outbound send. `bin/*.sh` — installer helpers.
+- `hooks/` — `gate-permission.py`, `permission.py`, `turn.py`.
+- `aup_watchdog.py` — the watchdog.
+- `commands/` — `/tgbot-install`, `/tgbot-update`, `/tgbot-uninstall`.
+- `skills/start`, `skills/close` — the session's bring-up and close rituals. The installer copies them into the consumer's `.claude/skills/`, where they are the consumer's to adapt; the copy in the consumer is the one its sessions run.
+- `rc-templates/` — systemd and rc.d templates, the consumer `settings.json`.
+- `memory-seed/` — three memory files the installer seeds; `examples/memory/` — more, not installed.
 
 ## License
 
