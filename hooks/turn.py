@@ -6,6 +6,9 @@ a 👀 reaction, so the sender knows the agent has it, and its chat goes into <c
 bridge shows 'typing…' there while that file exists (at most 30 min, in case a turn dies).
 Stop: the events that reached the agent mid-turn (they are in the transcript, never in a prompt) get
 their 👀 now, and busy.json goes.
+--seen <consumer>: the same as UserPromptSubmit for the lines on stdin. claude-watchd runs it as a
+watch's "seen" command when it hands lines to the agent mid-turn, so the 👀 lands then, not at Stop:
+    {"name": "tg", "command": "tail -F …", "seen": ["python3", "~/code/claude-tgbot/hooks/turn.py", "--seen", "/path/to/consumer"]}
 
 Wire it in the agent's .claude/settings.json, on both events:
     {"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}
@@ -29,8 +32,12 @@ KEEP = 500  # reacted messages remembered, so none gets a second call
 def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] == "--react":
         return react_now(Path(sys.argv[2]), json.loads(sys.argv[3]))
-    consumer = Path(sys.argv[1]).expanduser().resolve()
-    hook = json.load(sys.stdin)
+    if len(sys.argv) > 2 and sys.argv[1] == "--seen":  # watchd handed these lines (stdin) to the agent
+        consumer = Path(sys.argv[2]).expanduser().resolve()
+        hook = {"hook_event_name": "UserPromptSubmit", "prompt": sys.stdin.read()}
+    else:
+        consumer = Path(sys.argv[1]).expanduser().resolve()
+        hook = json.load(sys.stdin)
     busy = consumer / "busy.json"
     if hook.get("hook_event_name") == "UserPromptSubmit":
         found = EVENT.findall(hook.get("prompt") or "")
