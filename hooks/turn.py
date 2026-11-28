@@ -54,6 +54,8 @@ def main() -> None:
     if not new:
         return
     seen_f.write_text(json.dumps({"ids": (seen + new)[-KEEP:]}))
+    if sys.argv[1] == "--seen":  # nobody waits on it, and a detached child would die with it
+        return react_now(consumer, new)
     subprocess.Popen([sys.executable, __file__, "--react", str(consumer), json.dumps(new)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
