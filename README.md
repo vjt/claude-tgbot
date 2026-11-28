@@ -67,6 +67,7 @@ Every key the code reads is in [`.env.example`](.env.example), one line each. Th
 | `TELEGRAM_KEEP_PENDING` | off | `1` delivers what arrived while the bridge was down (Telegram keeps it 24 h); otherwise the bridge starts with `drop_pending_updates` and those messages are lost |
 | `TELEGRAM_AGENT_DIR` | the consumer dir | where the agent's `claude` runs, for `/stop` and `/status` |
 | `TELEGRAM_CLEAR_CMD` | off | the command `/clear` runs, without a shell: e.g. `systemctl --user kill -s SIGUSR1 claude-watchdog@mybot` ([claude-watchdog](https://github.com/vjt/claude-watchdog)) |
+| `TELEGRAM_MODELS` | off | the models `/model` offers as buttons, Claude Code `/model` aliases or ids, space- or comma-separated: e.g. `opus sonnet haiku` |
 | `TELEGRAM_PERM_WAIT` | `300` | seconds a permission DM waits for a tap |
 | `TELEGRAM_BOT_API_URL` | cloud | a local Bot API server (see "File uploads") |
 | `TELEGRAM_USAGE` | off | `1` turns on the usage report (see below: it reads Claude Code's OAuth token) |
@@ -94,6 +95,7 @@ The agent never sees these: they cost no tokens, work when the agent is busy or 
 | `/start` | anyone | your `user_id` and `chat_id`; for an allowed user also an `IDENTIFY` event; for an unknown one in private, the access request to the admins |
 | `/stop` | admin, publisher | Esc to the agent's tmux pane (the `claude` in `TELEGRAM_AGENT_DIR`, exact match), only while it shows "esc to interrupt": an Esc to an idle prompt is not harmless, two open the rewind menu |
 | `/clear` | admin | only with `TELEGRAM_CLEAR_CMD`: runs it, so the watchdog warns the agent, waits for the turn to end and types `/clear` and the resume prompt |
+| `/model` | admin | only with `TELEGRAM_MODELS`: the model of the agent's last reply (from its newest transcript) and a button per model; `/model <name>` or a tap types `/model <name>` into the agent's pane, only with no turn running and the input box empty, and answers with Claude Code's own line ("Set model to …"). Claude Code also saves it as the default for that user's new sessions |
 | `/status` | anyone allowed | working (for how long, from Claude Code's spinner; its text, the current task, to admins only) or idle; how many messages sent to the agent have no 👀 yet (with `turn.py`); with the usage report on, the budget warning (to everyone once the tokens are gone, to admins at any level) |
 | `/users` | admin, private | who reaches the agent, with buttons |
 | `/chats` | admin, private | the groups, with a ❌ button each |

@@ -18,7 +18,8 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   ERROR <stage> <detail>
 
 /stop, /status, /users, /chats and /allow are answered by the bridge itself, never by the agent; so is
-/usage (/bolletta with TELEGRAM_LANG=it) when TELEGRAM_USAGE=1.
+/usage (/bolletta with TELEGRAM_LANG=it) when TELEGRAM_USAGE=1, /clear with TELEGRAM_CLEAR_CMD and
+/model with TELEGRAM_MODELS.
 """
 from __future__ import annotations
 
@@ -72,7 +73,7 @@ OUTBOX = CONSUMER_DIR / "outbox"
 # The bot interprets six commands directly: /start (identity bootstrap), /stop
 # (interrupt the agent's turn), /status (is it working, what is queued), /users,
 # /chats and /allow (who reaches it), and with TELEGRAM_USAGE=1 a seventh, the usage
-# (see USAGE below), with TELEGRAM_CLEAR_CMD /clear (see CLEAR_CMD): all but /start without the agent, so they work when it is busy
+# (see USAGE below), with TELEGRAM_CLEAR_CMD /clear (see CLEAR_CMD), with TELEGRAM_MODELS /model (see MODELS): all but /start without the agent, so they work when it is busy
 # or out of tokens, and the agent never gets to change who reaches it. Every other
 # slash-command flows through as a COMMAND event — the agent owns the vocabulary, so
 # adding a new command never requires a bot change.
@@ -126,8 +127,22 @@ if USAGE:
 CLEAR_CMD = ENV.get("TELEGRAM_CLEAR_CMD") or os.environ.get("TELEGRAM_CLEAR_CMD") or ""
 if CLEAR_CMD:
     RESERVED_COMMANDS.add("clear")
+# /model, opt-in: TELEGRAM_MODELS lists the models offered as buttons, Claude Code /model aliases or ids
+# (e.g. "opus sonnet haiku"). The bridge types `/model <name>` into the agent's pane. Admins only.
+# A name is typed into a terminal, so only these characters, and short enough for callback_data (64 bytes).
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\[\]_-]{0,55}\Z")  # with .match: \Z, $ lets a "\n" through
+MODEL_DATA = re.compile(r"model:([A-Za-z0-9][A-Za-z0-9.\[\]_-]{0,55})\Z")
+_models = (ENV.get("TELEGRAM_MODELS") or os.environ.get("TELEGRAM_MODELS") or "").replace(",", " ").split()
+MODELS = [m for m in _models if MODEL_NAME.match(m)]
+BAD_MODELS = [m for m in _models if not MODEL_NAME.match(m)]  # reported at start
+if MODELS:
+    RESERVED_COMMANDS.add("model")
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
 AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
+# Claude Code's transcripts of that dir, for the model /model shows: every non-alphanumeric character
+# of the path becomes "-" (bin/encode-project-dir.sh).
+TRANSCRIPTS = (Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")) / "projects"
+               / re.sub(r"[^A-Za-z0-9]", "-", str(AGENT_DIR)))
 
 # Optional local Bot API server (github.com/tdlib/telegram-bot-api) running
 # with --local. The cloud API refuses getFile above 20 MB; a local server
@@ -441,6 +456,161 @@ async def on_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await m.reply_text(text)
     log("<", f"COMMAND /clear chat={update.effective_chat.id} {_tail(update)}")
     log(">", f"CLEAR chat={update.effective_chat.id} {text!r}")
+
+
+def _is_rule(line: str) -> bool:
+    s = line.strip()
+    return len(s) >= 8 and set(s) == {"─"}
+
+
+def _input_box(screen: str) -> str | None:
+    """What is typed in Claude Code's input box, "" if empty; None if no box is on screen (a dialog or a
+    picker replaces it). The box is a "❯" at column 0 right under a ─── rule, down to the next rule."""
+    lines = [line.rstrip() for line in screen.split("\n")]
+    top = next((i - 1 for i in range(len(lines) - 1, 0, -1)
+                if lines[i].startswith("❯") and _is_rule(lines[i - 1])), None)
+    if top is None:
+        return None
+    bottom = next((j for j in range(top + 2, len(lines)) if _is_rule(lines[j])), None)
+    if bottom is None:
+        return None
+    body = lines[top + 1:bottom]
+    return " ".join(" ".join([body[0][1:]] + body[1:]).replace("\xa0", " ").split())
+
+
+def _tmux(*args: str) -> str | None:
+    """A tmux command's stdout, None if it failed."""
+    try:
+        r = subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+# Claude Code's answer to /model: "Set model to `Opus 5.5` and saved as your default for new sessions".
+MODEL_SET = re.compile(r"Set model to .+")
+
+
+def _pane_text(pane: str) -> str:
+    """The pane with 200 lines of history: a confirmation counted before and after typing must not
+    scroll out of sight in between."""
+    return _tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane) or ""
+
+
+def _settle(pane: str, done, tries: int = 12, gap: float = 0.25) -> str:
+    """Look at the pane until done(screen) or the tries run out; the last screen."""
+    screen = ""
+    for _ in range(tries):
+        time.sleep(gap)
+        screen = _pane_text(pane)
+        if done(screen):
+            break
+    return screen
+
+
+def _model_agent(name: str) -> str:
+    """Type `/model <name>` into the agent's pane, only into an empty input box with no turn running,
+    and read Claude Code's answer. Text and Enter go in two send-keys: in one the line stays unsubmitted.
+    Text that does not show as typed is taken back out, never submitted."""
+    pane, screen = _agent_screen()
+    if not pane:
+        return T("model.no_agent")
+    if _working(screen):
+        return T("model.busy")
+    typed = _input_box(screen)
+    if typed is None:
+        return T("model.no_box")
+    if typed:
+        return T("model.typing")
+    line = f"/model {name}"
+    before = len(MODEL_SET.findall(_pane_text(pane)))
+    if _tmux("send-keys", "-t", pane, "-l", "--", line) is None:
+        return T("model.failed", err="send-keys")
+    if _input_box(_settle(pane, lambda s: _input_box(s) == line)) != line:
+        _tmux("send-keys", "-t", pane, "-N", str(len(line)), "BSpace")
+        return T("model.failed", err="not in the input box")
+    if _tmux("send-keys", "-t", pane, "Enter") is None:
+        return T("model.failed", err="send-keys Enter")
+    screen = _settle(pane, lambda s: len(MODEL_SET.findall(s)) > before, tries=20)
+    found = MODEL_SET.findall(screen)
+    if len(found) > before:
+        return T("model.done", line=found[-1].replace("`", "").strip())
+    return T("model.sent", name=name)
+
+
+def _current_model() -> str:
+    """The model of the agent's last reply, from its newest transcript; "" if none is readable."""
+    try:
+        newest = max(TRANSCRIPTS.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+        with open(newest, "rb") as f:
+            f.seek(max(0, newest.stat().st_size - 512 * 1024))
+            tail = f.read()
+    except (OSError, ValueError):
+        return ""
+    for raw in reversed(tail.splitlines()):
+        if b'"assistant"' not in raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        model = (rec.get("message") or {}).get("model") if rec.get("type") == "assistant" else None
+        if model and model != "<synthetic>":
+            return model
+    return ""
+
+
+def _model_view() -> tuple[str, InlineKeyboardMarkup]:
+    text = T("model.head", current=_current_model() or T("model.current_unknown"))
+    rows = [MODELS[i:i + 3] for i in range(0, len(MODELS), 3)]
+    return text, InlineKeyboardMarkup(
+        [[InlineKeyboardButton(m, callback_data=f"model:{m}") for m in row] for row in rows])
+
+
+async def on_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/model — the agent's model and a button per TELEGRAM_MODELS; /model <name> switches at once.
+    Admins only: it changes what every turn costs, and Claude Code saves it as the default for new
+    sessions."""
+    ok, _ = _authorize(update)
+    if not ok:
+        await _deny(update, "COMMAND")
+        return
+    m = update.effective_message
+    if not m:
+        return
+    log("<", f"COMMAND /model chat={update.effective_chat.id} {_tail(update)}")
+    if _role_of(update.effective_user.id) != "admin":
+        await m.reply_text(T("model.forbidden"))
+        return
+    _, args = _parse_command(m.text or "")
+    if not args:
+        text, kb = await asyncio.to_thread(_model_view)
+        await m.reply_text(text, reply_markup=kb)
+        return
+    name = args.split()[0]
+    text = await asyncio.to_thread(_model_agent, name) if MODEL_NAME.match(name) else T("model.bad_name")
+    await m.reply_text(text)
+    log(">", f"MODEL chat={update.effective_chat.id} {name!r} {text!r}")
+
+
+async def _on_model(update: Update) -> None:
+    """A tap on a /model button: type it, say what Claude Code answered, drop the buttons."""
+    q = update.callback_query
+    if _role_of(update.effective_user.id) != "admin":
+        await q.answer(T("admins_only"), show_alert=True)
+        return
+    name = MODEL_DATA.match(q.data).group(1)
+    log("<", f"MODEL tap {name!r} {_tail(update)}")
+    try:
+        await q.answer()
+    except Exception:
+        pass
+    text = await asyncio.to_thread(_model_agent, name)
+    log(">", f"MODEL {name!r} {text!r}")
+    try:
+        await q.edit_message_text(f"{q.message.text or ''}\n\n→ {text}")
+    except Exception as e:
+        log("*", f"MODEL edit failed: {e!r}")
 
 
 def _status_text(admin: bool) -> str:
@@ -851,6 +1021,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if USERS_DATA.match(q.data or ""):
         await _on_users(update)
         return
+    if MODELS and MODEL_DATA.match(q.data or ""):
+        await _on_model(update)
+        return
     try:
         await q.answer()
     except Exception:
@@ -931,7 +1104,8 @@ async def _post_init(app: Application) -> None:
         cmds = list(await app.bot.get_my_commands())
         ours = ([BotCommand(USAGE_CMD, T("cmd.usage"))] if USAGE else []) + [
             BotCommand(c, T(f"cmd.{c}")) for c in ("stop", "status", "users", "chats", "allow")] + (
-            [BotCommand("clear", T("cmd.clear"))] if CLEAR_CMD else [])
+            [BotCommand("clear", T("cmd.clear"))] if CLEAR_CMD else []) + (
+            [BotCommand("model", T("cmd.model"))] if MODELS else [])
         mine = {c.command for c in ours}
         # the usage command an earlier run registered, in any language, when this one does not
         stale = {(strings.text(lang, "usage.command"), strings.text(lang, "cmd.usage")) for lang in strings.LANGS}
@@ -970,6 +1144,8 @@ def main() -> int:
         emit("ERROR", "config", "no admin in users.json: nobody can manage the bridge")
     if KEEP_DAYS is None:
         emit("ERROR", "config", f"TELEGRAM_KEEP_DAYS={_keep!r} is not a number of days: inbox/ and outbox/ are kept")
+    if BAD_MODELS:
+        emit("ERROR", "config", f"TELEGRAM_MODELS: not model names, left out: {' '.join(BAD_MODELS)}")
     builder =ApplicationBuilder().token(TOKEN).post_init(_post_init)
     if LOCAL_MODE:
         builder = (
@@ -986,6 +1162,8 @@ def main() -> int:
     app.add_handler(CommandHandler("stop", on_stop))
     if CLEAR_CMD:
         app.add_handler(CommandHandler("clear", on_clear))
+    if MODELS:
+        app.add_handler(CommandHandler("model", on_model))
     app.add_handler(CommandHandler("status", on_status))
     app.add_handler(CommandHandler("allow", on_allow))
     app.add_handler(CommandHandler("chats", on_chats))
