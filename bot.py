@@ -544,6 +544,8 @@ def _model_agent(name: str) -> str:
 
 
 CTX_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+# Tokens of context, not a share of the window: a long context dulls the agent whatever the window.
+CTX_DOTS = ((500_000, "🔴"), (350_000, "🟠"), (200_000, "🟡"), (0, "🟢"))
 
 
 def _last_reply() -> tuple[str, int]:
@@ -584,7 +586,8 @@ def _ctx_text() -> str:
     if not ctx:
         return ""
     window = CTX_WINDOW or (1_000_000 if "[1m]" in model.lower() else 200_000)
-    return T("status.ctx", pct=round(ctx * 100 / window), used=f"{ctx // 1000}k",
+    dot = next(d for n, d in CTX_DOTS if ctx >= n)
+    return T("status.ctx", dot=dot, pct=round(ctx * 100 / window), used=f"{ctx // 1000}k",
              window=f"{window // 1_000_000}M" if window % 1_000_000 == 0 else f"{window // 1000}k")
 
 

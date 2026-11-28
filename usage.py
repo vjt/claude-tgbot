@@ -90,27 +90,30 @@ class Usage:
 
     # ---- verdicts --------------------------------------------------------
 
-    def status(self, data: dict, now: float | None = None) -> tuple[int, str]:
-        """(level, one line) for the warning. Level OK = nothing to say."""
+    def status(self, data: dict, now: float | None = None, short: bool = False) -> tuple[int, str]:
+        """(level, one line) for the warning. Level OK = nothing to say. short: without the numbers and
+        the reset times the usage report already shows on lines of their own."""
         now = time.time() if now is None else now
         level, parts = OK, []
         for kind, pct, reset, label in self.limits(data):
             if kind not in ("session", "weekly_all"):
                 continue
+            when = "" if short else ", " + self._when(reset, now)
             if pct >= 100:
                 level = max(level, OUT)
-                parts.append(self.t("usage.used_up", label=label, when=self._when(reset, now)))
+                parts.append(self.t("usage.used_up", label=label) + when)
             elif kind == "weekly_all" and reset:
                 line = self.ceiling(reset, now)
-                if pct > line:
-                    level = max(level, OVER)
-                    parts.append(self.t("usage.over", label=label, pct=pct, line=line, when=self._when(reset, now)))
-                elif pct > line - RISK_MARGIN:
-                    level = max(level, RISK)
-                    parts.append(self.t("usage.risk", label=label, pct=pct, line=line, when=self._when(reset, now)))
+                if pct > line - RISK_MARGIN:
+                    over = pct > line
+                    level = max(level, OVER if over else RISK)
+                    text = self.t("usage.over" if over else "usage.risk", label=label, gap=abs(pct - line))
+                    if not short:
+                        text += self.t("usage.detail", pct=pct, line=line) + when
+                    parts.append(text + self._dry(pct, reset, now))
             elif kind == "session" and pct >= SESSION_RISK:
                 level = max(level, RISK)
-                parts.append(self.t("usage.nearly_gone", label=label, pct=pct, when=self._when(reset, now)))
+                parts.append(self.t("usage.nearly_gone", label=label, pct=pct) + when)
         if level == OK:
             return OK, ""
         head = self.t("usage.out_head" if level == OUT else "usage.warn_head")
@@ -131,7 +134,7 @@ class Usage:
             lines.append(f"{label} {pct:.0f}%{extra} — {self._when(reset, now)}")
         if not lines:
             return self.t("usage.no_limits")
-        _, warn = self.status(data, now)
+        _, warn = self.status(data, now, short=True)
         return "\n".join([self.t("usage.head"), *lines] + ([warn] if warn else []))
 
     def should_warn(self, chat_id: int, level: int, now: float | None = None) -> bool:
@@ -147,14 +150,32 @@ class Usage:
             return True
         return False
 
+    def _dry(self, pct: float, reset: float, now: float) -> str:
+        """At the pace of the week so far: when the tokens run out, if that is before the reset, and for
+        how long the agent then stays without."""
+        elapsed = now - (reset - WEEK)
+        if pct <= 0 or elapsed <= 0:
+            return ""
+        end = now + (100 - pct) * elapsed / pct
+        if end >= reset:
+            return ""
+        return self.t("usage.dry", day=self._day(end), at=self._at(end), span=self._span(reset - end))
+
     def _when(self, reset: float | None, now: float) -> str:
         if not reset:
             return self.t("usage.reset_unknown")
-        t = datetime.fromtimestamp(reset, self.tz)
-        left = max(0, int(reset - now))
+        return self.t("usage.reset", day=self._day(reset), at=self._at(reset), span=self._span(reset - now))
+
+    def _day(self, ts: float) -> str:
+        return self.t("usage.days").split()[datetime.fromtimestamp(ts, self.tz).weekday()]
+
+    def _at(self, ts: float) -> str:
+        return f"{datetime.fromtimestamp(ts, self.tz):%H:%M}"
+
+    def _span(self, secs: float) -> str:
+        left = max(0, int(secs))
         d, h, m = left // 86400, left % 86400 // 3600, left % 3600 // 60
-        span = self.t("usage.span_days", d=d, h=h) if d else f"{h}h{m:02d}m" if h else f"{m}m"
-        return self.t("usage.reset", day=self.t("usage.days").split()[t.weekday()], at=f"{t:%H:%M}", span=span)
+        return self.t("usage.span_days", d=d, h=h) if d else f"{h}h{m:02d}m" if h else f"{m}m"
 
 
 def _epoch(iso) -> float | None:
