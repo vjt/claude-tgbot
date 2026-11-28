@@ -17,7 +17,8 @@ Events emitted to stdout (one line each, JSON-quoted text fields):
   IDENTIFY chat_id=<n> user_id=<n> username=<s>   (allowed /start only)
   ERROR <stage> <detail>
 
-/bolletta, /stop, /status, /users, /chats and /allow are answered by the bridge itself, never by the agent.
+/stop, /status, /users, /chats and /allow are answered by the bridge itself, never by the agent; so is
+/usage (/bolletta with TELEGRAM_LANG=it) when TELEGRAM_USAGE=1.
 """
 from __future__ import annotations
 
@@ -45,7 +46,8 @@ from telegram.ext import (
     filters,
 )
 
-from bolletta import OK, OUT, Bolletta
+import strings
+from usage import OK, OUT, Usage
 
 # Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
@@ -63,14 +65,14 @@ ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
 
-# The bot interprets seven commands directly: /start (identity bootstrap),
-# /bolletta (the usage), /stop (interrupt the agent's turn), /status (is it
-# working, what is queued), /users, /chats and /allow (who reaches it): all but
-# /start without the agent, so they work when it is busy or out of tokens, and the
-# agent never gets to change who reaches it. Every other slash-command flows through as a
-# COMMAND event — the agent owns the vocabulary, so adding a new command never
-# requires a bot change.
-RESERVED_COMMANDS = {"start", "bolletta", "stop", "status", "allow", "chats", "users"}
+# The bot interprets six commands directly: /start (identity bootstrap), /stop
+# (interrupt the agent's turn), /status (is it working, what is queued), /users,
+# /chats and /allow (who reaches it), and with TELEGRAM_USAGE=1 a seventh, the usage
+# (see USAGE below): all but /start without the agent, so they work when it is busy
+# or out of tokens, and the agent never gets to change who reaches it. Every other
+# slash-command flows through as a COMMAND event — the agent owns the vocabulary, so
+# adding a new command never requires a bot change.
+RESERVED_COMMANDS = {"start", "stop", "status", "allow", "chats", "users"}
 # hooks/turn.py writes this while the agent works on a Telegram request: the
 # bridge shows 'typing…' in the chats it lists, for at most BUSY_MAX seconds.
 BUSY_FILE = CONSUMER_DIR / "busy.json"
@@ -85,7 +87,6 @@ SPINNER = re.compile(r"^\s*\S\s+(.+?…)\s+\(([^·)]+)", re.M)
 # PERM_DIR/<id>.answer: the bridge writes it, the agent never sees the tap.
 PERM_DIR = CONSUMER_DIR / "perm"
 PERM_DATA = re.compile(r"^perm:([0-9a-f]{16}):([yan])$")
-PERM_LABEL = {"y": "✅ sì", "a": "✅ sempre", "n": "❌ no"}
 
 
 def load_env() -> dict[str, str]:
@@ -105,8 +106,15 @@ def load_env() -> dict[str, str]:
 
 ENV = load_env()
 TOKEN = ENV.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or ""
+# The language of every text the bridge writes (strings.py): en (default) or it.
+T = strings.using(ENV.get("TELEGRAM_LANG") or os.environ.get("TELEGRAM_LANG"))
 
-BOLLETTA = Bolletta({**os.environ, **ENV})
+# The Claude plan usage (usage.py), opt-in with TELEGRAM_USAGE=1: it reads Claude Code's OAuth token and
+# calls an undocumented endpoint. Off: no command, nothing reserved, no budget warning, nothing loaded.
+USAGE = Usage({**os.environ, **ENV}) if (ENV.get("TELEGRAM_USAGE") or os.environ.get("TELEGRAM_USAGE")) == "1" else None
+USAGE_CMD = T("usage.command")  # /usage, /bolletta in Italian
+if USAGE:
+    RESERVED_COMMANDS.add(USAGE_CMD)
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
 AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
 
@@ -281,20 +289,20 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     log("<", f"/start from user_id={uid} chat_id={cid} username={uname} role={role} authorized={ok}")
     if ok:
         await update.effective_message.reply_text(
-            f"bridge online. your user_id={uid}, chat_id={cid}, role={role}."
+            T("start.ok", uid=uid, cid=cid, role=role)
         )
     else:
         await update.effective_message.reply_text(
-            f"your user_id is {uid}, chat_id is {cid}. not authorized — ask operator to allow."
+            T("start.denied", uid=uid, cid=cid)
         )
         if c.type == "private" and uid not in USERS and uid not in ASKED:
             await _ask_access(context.bot, u)
 
 
 def _access_keyboard(uid: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("👤 publisher", callback_data=f"access:publisher:{uid}"),
-                                  InlineKeyboardButton("👁 viewer", callback_data=f"access:viewer:{uid}"),
-                                  InlineKeyboardButton("❌ no", callback_data=f"access:rm:{uid}")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton(T("role.publisher"), callback_data=f"access:publisher:{uid}"),
+                                  InlineKeyboardButton(T("role.viewer"), callback_data=f"access:viewer:{uid}"),
+                                  InlineKeyboardButton(T("no"), callback_data=f"access:rm:{uid}")]])
 
 
 async def _ask_access(bot, u) -> None:
@@ -304,15 +312,15 @@ async def _ask_access(bot, u) -> None:
     who = f"{u.full_name}" + (f" (@{u.username})" if u.username else "") + f", id {u.id}"
     for admin in _admins():
         try:
-            await bot.send_message(admin, f"🔑 {who} chiede di entrare.", reply_markup=_access_keyboard(u.id))
+            await bot.send_message(admin, T("access.asks", who=who), reply_markup=_access_keyboard(u.id))
         except Exception as e:
             log("*", f"ACCESS ask to {admin} failed: {e!r}")
     log("*", f"ACCESS asked user_id={u.id} name={u.full_name!r}")
 
 
-async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/bolletta — the usage, answered here: no agent, no tokens. In a group only when addressed
-    (/bolletta@thisbot): every bot there shares the same account and would answer the same thing."""
+async def on_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/usage — the usage, answered here: no agent, no tokens. In a group only when addressed
+    (/usage@thisbot): every bot there shares the same account and would answer the same thing."""
     ok, _ = _authorize(update)
     if not ok:
         await _deny(update, "COMMAND")
@@ -322,10 +330,10 @@ async def on_bolletta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if update.effective_chat.type != "private" and "@" not in (m.text or "").split(" ", 1)[0]:
         return
-    text = BOLLETTA.report(await asyncio.to_thread(BOLLETTA.fetch))
+    text = USAGE.report(await asyncio.to_thread(USAGE.fetch))
     await m.reply_text(text)
-    log("<", f"COMMAND /bolletta chat={update.effective_chat.id} {_tail(update)}")
-    log(">", f"BOLLETTA chat={update.effective_chat.id} {text!r}")
+    log("<", f"COMMAND /{USAGE_CMD} chat={update.effective_chat.id} {_tail(update)}")
+    log(">", f"USAGE chat={update.effective_chat.id} {text!r}")
 
 
 def _agent_pane() -> str | None:
@@ -366,15 +374,15 @@ def _stop_agent() -> str:
     them open the rewind menu."""
     pane, screen = _agent_screen()
     if not pane:
-        return "⏹ non trovo l'agente: nessun claude in tmux in quella cartella"
+        return T("stop.no_agent")
     if not _working(screen):
-        return "⏹ l'agente non sta lavorando, niente da fermare"
+        return T("stop.idle")
     try:
         subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"], timeout=5, check=True)
     except (OSError, subprocess.SubprocessError) as e:
-        return f"⏹ non riesco a fermarlo ({type(e).__name__})"
+        return T("stop.failed", err=type(e).__name__)
     BUSY_FILE.unlink(missing_ok=True)
-    return "⏹ fermato"
+    return T("stop.done")
 
 
 async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -388,7 +396,7 @@ async def on_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not m:
         return
     role = _role_of(update.effective_user.id)
-    text = await asyncio.to_thread(_stop_agent) if role in ("admin", "publisher") else "⏹ non puoi fermarlo"
+    text = await asyncio.to_thread(_stop_agent) if role in ("admin", "publisher") else T("stop.forbidden")
     await m.reply_text(text)
     log("<", f"COMMAND /stop chat={update.effective_chat.id} {_tail(update)}")
     log(">", f"STOP chat={update.effective_chat.id} {text!r}")
@@ -399,24 +407,24 @@ def _status_text(admin: bool) -> str:
     task, which can name anything it works on) only to admins."""
     pane, screen = _agent_screen()
     if not pane:
-        return "🔴 agente non trovato: nessun claude in tmux in quella cartella"
+        return T("status.no_agent")
     if _working(screen):
         found = SPINNER.findall(screen)
         what, took = found[-1] if found else ("", "?")
-        text = f"🟡 sta lavorando da {took.strip()}" + (f": {what}" if admin and what else "")
+        text = T("status.working", took=took.strip()) + (f": {what}" if admin and what else "")
     else:
-        text = "🟢 fermo, in attesa"
+        text = T("status.idle")
     try:
         seen = set(json.loads(REACTED_FILE.read_text())["ids"])
     except (OSError, ValueError, KeyError, TypeError):
         return text  # no turn hook: nothing to count against
     queued = sum(1 for k in EMITTED if k not in seen)
-    return text + (f"\n📥 in coda: {queued} {'messaggio' if queued == 1 else 'messaggi'}" if queued else "")
+    return text + ("\n" + T("status.queued_one" if queued == 1 else "status.queued_many", n=queued) if queued else "")
 
 
 async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/status — is the agent working, how many messages wait; and, when the tokens are gone, until
-    when. Answered here, so it answers when the agent cannot."""
+    """/status — is the agent working, how many messages wait; and, with the usage on and the tokens
+    gone, until when. Answered here, so it answers when the agent cannot."""
     ok, _ = _authorize(update)
     if not ok:
         await _deny(update, "COMMAND")
@@ -426,9 +434,9 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     admin = _role_of(update.effective_user.id) == "admin"
     text = await asyncio.to_thread(_status_text, admin)
-    data = await asyncio.to_thread(BOLLETTA.fetch)
+    data = await asyncio.to_thread(USAGE.fetch) if USAGE else ""
     if not isinstance(data, str):
-        level, warn = BOLLETTA.status(data)
+        level, warn = USAGE.status(data)
         if level == OUT or (admin and level != OK):
             text += "\n" + warn
     await m.reply_text(text)
@@ -438,12 +446,11 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def _chats_view(bot_username: str) -> tuple[str, InlineKeyboardMarkup | None]:
     if not CHATS:
-        return (f"Nessun gruppo: ascolto solo i DM di chi è in allowlist. "
-                f"Per aggiungerne uno: /allow@{bot_username} nel gruppo."), None
-    text = "\n".join(["Gruppi dove ascolto (più i DM di chi è in allowlist):"]
+        return T("chats.none", bot=bot_username), None
+    text = "\n".join([T("chats.head")]
                      + [f"• {title} ({cid})" for cid, title in CHATS.items()])
     return text, InlineKeyboardMarkup(
-        [[InlineKeyboardButton(f"❌ togli {title}", callback_data=f"chats:rm:{cid}")] for cid, title in CHATS.items()])
+        [[InlineKeyboardButton(T("chats.drop", title=title), callback_data=f"chats:rm:{cid}")] for cid, title in CHATS.items()])
 
 
 async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -456,13 +463,13 @@ async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _deny(update, "COMMAND")
         return
     if "@" not in (m.text or "").split(" ", 1)[0]:
-        await m.reply_text(f"per nome: /allow@{context.bot.username}")
+        await m.reply_text(T("allow.by_name", bot=context.bot.username))
         return
     known = c.id in CHATS
     CHATS[c.id] = c.title or str(c.id)
     _save(CHATS_FILE, CHATS)
     log("*", f"ALLOW chat={c.id} title={CHATS[c.id]!r} by={_username_of(update)}")
-    await m.reply_text("già ascoltavo qui." if known else "ok, ascolto qui.")
+    await m.reply_text(T("allow.already" if known else "allow.ok"))
 
 
 async def on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -482,14 +489,14 @@ async def _on_chats(update: Update) -> None:
     """A tap on a /chats button: the group goes, the list is redrawn. Only an admin."""
     q = update.callback_query
     if _role_of(update.effective_user.id) != "admin":
-        await q.answer("solo un admin", show_alert=True)
+        await q.answer(T("admins_only"), show_alert=True)
         return
     cid = int(CHATS_DATA.match(q.data).group(1))
     title = CHATS.pop(cid, None)
     if title is not None:
         _save(CHATS_FILE, CHATS)
         log("*", f"DISALLOW chat={cid} title={title!r} by={_username_of(update)}")
-    await q.answer(f"tolta: {title}" if title is not None else "già tolta")
+    await q.answer(T("chats.dropped", title=title) if title is not None else T("chats.already_dropped"))
     text, kb = _chats_view(update.get_bot().username)
     try:
         await q.edit_message_text(text, reply_markup=kb)
@@ -503,7 +510,7 @@ ROLE_ICON = {"admin": "🛡", "publisher": "👤", "viewer": "👁"}
 def _users_view() -> tuple[str, InlineKeyboardMarkup | None]:
     """The list and, for each publisher and viewer, a button to swap the role and one to drop it.
     Admins are listed without buttons: they change only on disk."""
-    lines = ["Chi mi raggiunge (gli admin si cambiano solo in users.json):"]
+    lines = [T("users.head")]
     rows = []
     for uid, u in sorted(USERS.items(), key=lambda kv: (ROLES.index(kv[1]["role"]), kv[1].get("name", ""))):
         name = u.get("name") or str(uid)
@@ -534,17 +541,17 @@ async def _on_users(update: Update) -> None:
     and never on an admin."""
     q = update.callback_query
     if _role_of(update.effective_user.id) != "admin":
-        await q.answer("solo un admin", show_alert=True)
+        await q.answer(T("admins_only"), show_alert=True)
         return
     source, action, uid = USERS_DATA.match(q.data).groups()
     uid = int(uid)
     if _role_of(uid) == "admin":
-        await q.answer("gli admin si cambiano solo in users.json", show_alert=True)
+        await q.answer(T("users.admin_on_disk"), show_alert=True)
         return
     by = _username_of(update)
     if action == "rm":
         gone = USERS.pop(uid, None)
-        note = "❌ fuori" if gone else "❌ no"
+        note = T("users.out") if gone else T("no")
     else:
         name = USERS.get(uid, {}).get("name")
         if not name:
@@ -586,26 +593,26 @@ async def _typing_loop(app: Application) -> None:
 
 
 async def _after_event(update: Update) -> None:
-    """An event is out to the agent: note it for /status, then, for a request from an admin in a private
-    chat, say first if the budget is at risk, over, or gone (rules in bolletta.py). Runs after the
-    emit, so the agent is never kept waiting."""
+    """An event is out to the agent: note it for /status, then, with the usage on, for a request from an
+    admin in a private chat, say first if the budget is at risk, over, or gone (rules in usage.py). Runs
+    after the emit, so the agent is never kept waiting."""
     u, c, m = update.effective_user, update.effective_chat, update.effective_message
     if c and m:
         EMITTED.append(f"{c.id}:{m.message_id}")
-    if not u or not c or not m or c.type != "private" or _role_of(u.id) != "admin":
+    if not USAGE or not u or not c or not m or c.type != "private" or _role_of(u.id) != "admin":
         return
     try:
-        data = await asyncio.to_thread(BOLLETTA.fetch)
+        data = await asyncio.to_thread(USAGE.fetch)
         if isinstance(data, str):
-            log("*", f"bolletta fetch failed: {data}")
+            log("*", f"usage fetch failed: {data}")
             return
-        level, text = BOLLETTA.status(data)
-        if not BOLLETTA.should_warn(c.id, level):
+        level, text = USAGE.status(data)
+        if not USAGE.should_warn(c.id, level):
             return
         await m.reply_text(text)
         log(">", f"BUDGET chat={c.id} level={level} {text!r}")
     except Exception as e:
-        log("*", f"bolletta warn failed: {e!r}")
+        log("*", f"usage warn failed: {e!r}")
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -675,7 +682,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     doc = m.document
     if doc.file_size and doc.file_size > MAX_FILE_BYTES:
-        await m.reply_text(f"file too big (> {MAX_FILE_BYTES // (1024*1024)} MB), rejected")
+        await m.reply_text(T("file.too_big", mb=MAX_FILE_BYTES // (1024*1024)))
         emit("ERROR", "document-too-big", f"size={doc.file_size}")
         return
     try:
@@ -699,7 +706,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     photo = m.photo[-1]  # highest-res variant
     if photo.file_size and photo.file_size > MAX_FILE_BYTES:
-        await m.reply_text(f"photo too big (> {MAX_FILE_BYTES // (1024*1024)} MB), rejected")
+        await m.reply_text(T("photo.too_big", mb=MAX_FILE_BYTES // (1024*1024)))
         emit("ERROR", "photo-too-big", f"size={photo.file_size}")
         return
     try:
@@ -727,7 +734,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not media:
         return
     if media.file_size and media.file_size > MAX_FILE_BYTES:
-        await m.reply_text(f"audio too big (> {MAX_FILE_BYTES // (1024*1024)} MB), rejected")
+        await m.reply_text(T("audio.too_big", mb=MAX_FILE_BYTES // (1024*1024)))
         emit("ERROR", "voice-too-big", f"size={media.file_size}")
         return
     name = getattr(media, "file_name", None) or f"voice_{media.file_unique_id}.oga"
@@ -789,7 +796,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if not ok:
         try:
-            await q.answer("not authorized")
+            await q.answer(T("not_authorized"))
         except Exception:
             pass
         await _deny(update, "CALLBACK")
@@ -821,18 +828,18 @@ async def _on_perm(update: Update) -> None:
     who = _username_of(update)
     log("<", f"PERM {pid} {choice} {_tail(update)}")
     if _role_of(update.effective_user.id) != "admin":
-        await q.answer("solo un admin decide i permessi", show_alert=True)
+        await q.answer(T("perm.admins_only"), show_alert=True)
         return
     pending = PERM_DIR / f"{pid}.json"
     if not pending.exists():
-        await q.answer("richiesta scaduta: si decide nel pane", show_alert=True)
-        note = "⌛ scaduta"
+        await q.answer(T("perm.expired_alert"), show_alert=True)
+        note = T("perm.expired")
     else:
         tmp = PERM_DIR / f"{pid}.tmp"
         tmp.write_text(json.dumps({"choice": choice, "by": who, "chat": q.message.chat.id if q.message else 0}))
         tmp.rename(PERM_DIR / f"{pid}.answer")
-        await q.answer(PERM_LABEL[choice])
-        note = f"{PERM_LABEL[choice]} ({who})"
+        await q.answer(T(f"perm.{choice}"))
+        note = f"{T(f'perm.{choice}')} ({who})"
     try:
         await q.edit_message_text(f"{q.message.text or ''}\n\n→ {note}")
     except Exception as e:
@@ -847,14 +854,12 @@ async def _post_init(app: Application) -> None:
     # registered (kept as it is).
     try:
         cmds = list(await app.bot.get_my_commands())
-        ours = [BotCommand("bolletta", "uso del piano Claude e reset"),
-                BotCommand("stop", "ferma il turno dell'agente"),
-                BotCommand("status", "l'agente sta lavorando? cosa c'è in coda"),
-                BotCommand("users", "chi mi raggiunge (admin, in privato)"),
-                BotCommand("chats", "i gruppi dove ascolto (admin, in privato)"),
-                BotCommand("allow", "ascolta in questo gruppo (admin, /allow@bot)")]
+        ours = ([BotCommand(USAGE_CMD, T("cmd.usage"))] if USAGE else []) + [
+            BotCommand(c, T(f"cmd.{c}")) for c in ("stop", "status", "users", "chats", "allow")]
         mine = {c.command for c in ours}
-        want = [c for c in cmds if c.command not in mine] + ours
+        # the usage command an earlier run registered, in any language, when this one does not
+        stale = {(strings.text(lang, "usage.command"), strings.text(lang, "cmd.usage")) for lang in strings.LANGS}
+        want = [c for c in cmds if c.command not in mine and (c.command, c.description) not in stale] + ours
         if [(c.command, c.description) for c in want] != [(c.command, c.description) for c in cmds]:
             await app.bot.set_my_commands(want)
     except Exception as e:
@@ -896,7 +901,8 @@ def main() -> int:
     app = builder.build()
 
     app.add_handler(CommandHandler("start", on_start))
-    app.add_handler(CommandHandler("bolletta", on_bolletta))
+    if USAGE:
+        app.add_handler(CommandHandler(USAGE_CMD, on_usage))
     app.add_handler(CommandHandler("stop", on_stop))
     app.add_handler(CommandHandler("status", on_status))
     app.add_handler(CommandHandler("allow", on_allow))

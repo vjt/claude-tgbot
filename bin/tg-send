@@ -10,7 +10,7 @@ the exit status is non-zero.
     tg-send --chat <id> --reply-to <msg_id> < text
     tg-send --chat <id> --voice reply.ogg [--caption "..."]   also --photo, --document
     tg-send --chat <id> --html < text              parse_mode HTML
-    tg-send --chat <id> --keyboard '[[{"text":"Sì","callback_data":"y"}]]' < text   buttons (CALLBACK events)
+    tg-send --chat <id> --keyboard '[[{"text":"Yes","callback_data":"y"}]]' < text   buttons (CALLBACK events)
     tg-send --chat <id> --edit <msg_id> < text     replace a message's text (prints `edited id=N`)
     tg-send --chat <id> --typing                   'typing…' indicator
     tg-send --chat <id> --react <msg_id> [--emoji 👀]   put a reaction on a message (prints `reacted id=N`)

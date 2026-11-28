@@ -1,70 +1,64 @@
 ---
-description: Update an installed claude-tgbot consumer — pull latest bridge code and restart services.
+description: Point an installed claude-tgbot consumer at the plugin version now installed — units, hook links, dependencies, memory seed — and restart its services.
 ---
 
 # /tgbot-update
 
-Refresh the bridge code for the current consumer and restart the running services. Assumes the consumer was installed via `/tgbot-install` at `$PWD`.
+Run this **after** updating the plugin itself with Claude Code: `/plugin update claude-tgbot` (or from the `/plugin` menu). Never `git pull` inside the plugin's directory: Claude Code manages it, and each version lives in its own directory, so the consumer's units and hook links must be moved to the new one — that is what this command does.
 
-```
-PLUGIN=~/.claude/plugins/claude-tgbot
-```
+The plugin's directory is `${CLAUDE_PLUGIN_ROOT}`: Claude Code fills it in in the commands below. If it reaches the shell empty, **stop** and ask the user where the plugin is — never guess the path. If the consumer was installed with `CLAUDE_TGBOT_NAME=<name>`, put it in front of every command below too.
 
 ## Steps
 
 ### 1. Verify consumer shape
 
 ```bash
-test -f .env && test -f bot.pid || { echo "no consumer here (.env or bot.pid missing). Run /tgbot-install first."; exit 1; }
+test -f .env && test -f users.json && test -L .claude/hooks/gate-permission.py || echo "no consumer here: run /tgbot-install first"
+readlink .claude/hooks/gate-permission.py
 ```
 
-Abort if either is missing.
+Abort if the first line printed. The link shows the plugin version the consumer uses now; if it already points into `${CLAUDE_PLUGIN_ROOT}`, ask the user whether they ran `/plugin update` first.
 
-### 2. Pull the plugin
+### 2. Dependencies
 
 ```bash
-cd "$PLUGIN/.." && git pull --ff-only 2>&1 | tail -20 && cd -
+~/.venv-tgbot/bin/pip install --quiet -r "${CLAUDE_PLUGIN_ROOT}/requirements.txt"
 ```
 
-If the pull fails (non-fast-forward, merge conflict in user-local changes), **stop** — surface the error to the user and let them resolve.
-
-### 3. Re-render service units if templates changed
+### 3. Re-render the units against this version, restart them
 
 ```bash
-bash "$PLUGIN/bin/detect-platform.sh"
+sh "${CLAUDE_PLUGIN_ROOT}/bin/detect-platform.sh"
 ```
 
-Then:
+- **systemd:** `bash "${CLAUDE_PLUGIN_ROOT}/bin/install-systemd.sh" --render-only bot watchdog`
+- **freebsd:** `env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh "${CLAUDE_PLUGIN_ROOT}/bin/install-freebsd.sh" --render-only bot watchdog`
 
-- **systemd:** `bash "$PLUGIN/bin/install-systemd.sh" --render-only bot watchdog`
-- **freebsd:** `env CLAUDE_TGBOT_CONSUMER="$PWD" sudo -E sh "$PLUGIN/bin/install-freebsd.sh" --render-only bot watchdog`
+`--render-only` rewrites the unit files and restarts the services that are running, without enabling anything (that was done at install).
 
-The `--render-only` flag writes the unit files but doesn't enable/start (already enabled). If rendering produces a diff, the install script restarts the affected service; otherwise it skips.
-
-### 4. Memory seed refresh
+### 4. Hook links, skills, watch, .gitignore
 
 ```bash
-bash "$PLUGIN/bin/install-memory.sh" "$PWD"
+sh "${CLAUDE_PLUGIN_ROOT}/bin/install-consumer.sh"
 ```
 
-Idempotent — adds any new seed files the plugin update introduced, never overwrites existing memories.
+Re-points `.claude/hooks/*.py` at this version. It never overwrites the consumer's skills, settings or watchd watch; if it prints `NOT WIRED …`, offer to merge the missing hook blocks from `${CLAUDE_PLUGIN_ROOT}/rc-templates/settings.json.tmpl` as in `/tgbot-install` step 8. A new version of the `start` / `close` skills is in `${CLAUDE_PLUGIN_ROOT}/skills/`: offer the user a diff against `.claude/skills/`.
 
-### 5. Restart services
+### 5. Memory seed refresh
 
 ```bash
-# systemd:
-systemctl --user restart claude-tgbot-bot claude-tgbot-aup-watchdog
-# freebsd:
-sudo service claude-tgbot-bot restart
-sudo service claude-tgbot-aup-watchdog restart
+sh "${CLAUDE_PLUGIN_ROOT}/bin/install-memory.sh" "$PWD"
 ```
+
+Idempotent — adds any new seed files the update introduced, never overwrites existing memories.
 
 ### 6. Verify
 
 ```bash
-ps -p "$(cat bot.pid)" | tail -1
-ps -p "$(cat aup_watchdog.pid)" | tail -1
+B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" systemd)"; systemctl --user is-active "$B.service" "$B-watchdog.service"
+# freebsd:
+B="$(sh "${CLAUDE_PLUGIN_ROOT}/bin/unit-name.sh" freebsd)"; service "$B" status; service "${B}_watchdog" status
 tail -5 bot.stdout.log
 ```
 
-Both alive, no fresh errors in the log → done.
+Both active, `READY` and no fresh `ERROR` / `FATAL` in the log → done. Tell the user that hook changes take effect in a new Claude session.

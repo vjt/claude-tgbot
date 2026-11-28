@@ -1,11 +1,13 @@
-"""bolletta — the Claude subscription usage, for /bolletta and for the budget warning.
+"""usage — the Claude subscription usage, for /usage (/bolletta in Italian) and for the budget warning.
 
-The bridge answers /bolletta itself, without the agent: it costs no tokens and still works when the
-tokens are gone, which is exactly when it is needed. The same numbers drive a warning the bridge
-sends an admin, in a private chat, when a request arrives and the budget is at risk or over.
+Opt-in: the bridge loads it only with TELEGRAM_USAGE=1 in the consumer .env. It then answers the
+command itself, without the agent: it costs no tokens and still works when the tokens are gone, which
+is exactly when it is needed. The same numbers drive a warning the bridge sends an admin, in a
+private chat, when a request arrives and the budget is at risk or over.
 
-Source: the endpoint Claude Code's own /usage calls. Undocumented, so the parse is defensive. The
-OAuth token is Claude Code's, re-read from disk on every fetch and NEVER refreshed here: a refresh
+Source: the endpoint Claude Code's own /usage calls. Undocumented, so the parse is defensive and it
+may break without notice. It reads Claude Code's OAuth token (TELEGRAM_USAGE_CREDS, default
+~/.claude/.credentials.json), re-read from disk on every fetch and NEVER refreshed here: a refresh
 from this side would rotate it under the live session.
 
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
@@ -22,6 +24,8 @@ import urllib.request
 from datetime import datetime, tzinfo
 from zoneinfo import ZoneInfo
 
+import strings
+
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 WEEK = 7 * 86400
 CACHE_TTL = 120  # seconds: one fetch serves a burst of messages
@@ -30,12 +34,12 @@ SESSION_RISK = 80  # 5h window at or above this percent = at risk
 REPEAT = 3600  # the same warning again in the same chat after this long
 
 OK, RISK, OVER, OUT = 0, 1, 2, 3
-DAYS = ("lun", "mar", "mer", "gio", "ven", "sab", "dom")
 
 
-class Bolletta:
+class Usage:
     def __init__(self, env: dict[str, str]):
         self.creds = os.path.expanduser(env.get("TELEGRAM_USAGE_CREDS") or "~/.claude/.credentials.json")
+        self.t = strings.using(env.get("TELEGRAM_LANG"))
         tz = env.get("TELEGRAM_TZ")
         self.tz: tzinfo | None = ZoneInfo(tz) if tz else None
         self.ceiling = _load_ceiling(os.path.expanduser(env.get("TELEGRAM_BUDGET_PY") or "~/.claude/usage.py"))
@@ -53,7 +57,7 @@ class Bolletta:
             with open(self.creds) as f:
                 tok = json.load(f)["claudeAiOauth"]["accessToken"]
         except (OSError, ValueError, KeyError) as e:
-            return f"credenziali illeggibili ({type(e).__name__})"
+            return self.t("usage.creds", err=type(e).__name__)
         req = urllib.request.Request(USAGE_URL, headers={
             "Authorization": f"Bearer {tok}",
             "anthropic-beta": "oauth-2025-04-20",
@@ -64,9 +68,9 @@ class Bolletta:
         except urllib.error.HTTPError as e:
             return f"HTTP {e.code}"
         except (OSError, ValueError) as e:
-            return f"errore ({type(e).__name__})"
+            return self.t("usage.fetch_error", err=type(e).__name__)
         if not isinstance(data, dict):
-            return "risposta illeggibile"
+            return self.t("usage.bad_answer")
         self._cache = (time.time(), data)
         return data
 
@@ -77,10 +81,10 @@ class Bolletta:
             if not isinstance(lim, dict) or not isinstance(lim.get("percent"), (int, float)):
                 continue
             kind = lim.get("kind") or "?"
-            label = {"session": "sessione 5h", "weekly_all": "settimana"}.get(kind, kind)
+            label = {"session": self.t("usage.session"), "weekly_all": self.t("usage.week")}.get(kind, kind)
             if kind == "weekly_scoped":
                 model = ((lim.get("scope") or {}).get("model") or {}).get("display_name") or "?"
-                label = f"settimana {model}"
+                label = self.t("usage.week_model", model=model)
             out.append((kind, float(lim["percent"]), _epoch(lim.get("resets_at")), label))
         return out
 
@@ -95,27 +99,27 @@ class Bolletta:
                 continue
             if pct >= 100:
                 level = max(level, OUT)
-                parts.append(f"{label} finita, {self._when(reset, now)}")
+                parts.append(self.t("usage.used_up", label=label, when=self._when(reset, now)))
             elif kind == "weekly_all" and reset:
                 line = self.ceiling(reset, now)
                 if pct > line:
                     level = max(level, OVER)
-                    parts.append(f"fuori budget: {label} {pct:.0f}% sopra la linea {line:.0f}%, {self._when(reset, now)}")
+                    parts.append(self.t("usage.over", label=label, pct=pct, line=line, when=self._when(reset, now)))
                 elif pct > line - RISK_MARGIN:
                     level = max(level, RISK)
-                    parts.append(f"rischi di sforare: {label} {pct:.0f}% vs linea {line:.0f}%, {self._when(reset, now)}")
+                    parts.append(self.t("usage.risk", label=label, pct=pct, line=line, when=self._when(reset, now)))
             elif kind == "session" and pct >= SESSION_RISK:
                 level = max(level, RISK)
-                parts.append(f"token quasi finiti: {label} {pct:.0f}%, {self._when(reset, now)}")
+                parts.append(self.t("usage.nearly_gone", label=label, pct=pct, when=self._when(reset, now)))
         if level == OK:
             return OK, ""
-        head = "⛔ token finiti — " if level == OUT else "⚠ "
+        head = self.t("usage.out_head" if level == OUT else "usage.warn_head")
         return level, head + " · ".join(parts)
 
     def report(self, data: dict | str, now: float | None = None) -> str:
-        """The /bolletta answer."""
+        """The answer to the usage command."""
         if isinstance(data, str):
-            return f"bolletta: {data}"
+            return self.t("usage.error", err=data)
         now = time.time() if now is None else now
         lines = []
         for kind, pct, reset, label in self.limits(data):
@@ -123,12 +127,12 @@ class Bolletta:
                 continue
             extra = ""
             if kind == "weekly_all" and reset:
-                extra = f", linea {self.ceiling(reset, now):.0f}%"
+                extra = self.t("usage.line", line=self.ceiling(reset, now))
             lines.append(f"{label} {pct:.0f}%{extra} — {self._when(reset, now)}")
         if not lines:
-            return "bolletta: risposta senza limiti leggibili"
+            return self.t("usage.no_limits")
         _, warn = self.status(data, now)
-        return "\n".join(["bolletta", *lines] + ([warn] if warn else []))
+        return "\n".join([self.t("usage.head"), *lines] + ([warn] if warn else []))
 
     def should_warn(self, chat_id: int, level: int, now: float | None = None) -> bool:
         """Once an hour per chat while the level holds, at once when it gets worse, on every request
@@ -145,12 +149,12 @@ class Bolletta:
 
     def _when(self, reset: float | None, now: float) -> str:
         if not reset:
-            return "reset ?"
+            return self.t("usage.reset_unknown")
         t = datetime.fromtimestamp(reset, self.tz)
         left = max(0, int(reset - now))
         d, h, m = left // 86400, left % 86400 // 3600, left % 3600 // 60
-        span = f"{d}g {h}h" if d else f"{h}h{m:02d}m" if h else f"{m}m"
-        return f"reset {DAYS[t.weekday()]} {t:%H:%M} (tra {span})"
+        span = self.t("usage.span_days", d=d, h=h) if d else f"{h}h{m:02d}m" if h else f"{m}m"
+        return self.t("usage.reset", day=self.t("usage.days").split()[t.weekday()], at=f"{t:%H:%M}", span=span)
 
 
 def _epoch(iso) -> float | None:

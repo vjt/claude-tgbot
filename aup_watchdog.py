@@ -3,7 +3,7 @@
 Watchdog / clear-sidecar for a claude-tgbot consumer's long-lived Claude
 Code session. Tails the active session JSONL under
 ~/.claude/projects/<encoded-consumer-path>/ and injects `/clear` into
-the tmux pane running `claude` with cwd == consumer dir on three
+the tmux pane running `claude` with cwd == consumer dir on four
 independent triggers:
 
 1. AUP refusal — assistant message matches "Usage Policy" / "unable to
@@ -11,10 +11,11 @@ independent triggers:
 2. Context — the last assistant reply read MAX_CTX_TOKENS or more of
    context, with no tool_use pending → clear.
 3. Idle — jsonl mtime hasn't advanced for IDLE_SEC AND there is no
-   pending assistant tool_use awaiting a user tool_result → clear.
+   pending assistant tool_use awaiting a user tool_result AND the session
+   has had IDLE_MIN_TURNS assistant turns since the last clear → clear.
 4. Manual — SIGUSR1 forces a /clear + scrub on the next tick, bypassing
    debounce. For testing the scrub flow on demand:
-       systemctl --user kill -s SIGUSR1 claude-<consumer>-aup-watchdog.service
+       systemctl --user kill -s SIGUSR1 claude-tgbot-<name>-watchdog.service
 
 All triggers share one cooldown window so back-to-back clears never
 stack. Nothing here runs claude itself — it only kicks the pane.
@@ -27,7 +28,6 @@ Config via env (set by the systemd unit):
                                 ~/.claude/projects/. Override when CC's encoding
                                 algorithm changes, or when running in a non-default
                                 HOME layout.
-    CLAUDE_TGBOT_TMUX_WINDOW    tmux target for list-panes, e.g. 0:myproject
     CLAUDE_TGBOT_ESCALATE_CHAT  (optional) Telegram chat_id to DM when pane
                                 resolution stays broken for RESOLVE_ALERT_SEC.
                                 Sent with bin/tg-send.
@@ -51,10 +51,6 @@ import time
 from pathlib import Path
 
 CONSUMER_DIR = Path(os.environ["CLAUDE_TGBOT_CONSUMER_DIR"]).resolve()
-# TMUX_WINDOW kept for backwards compat / unit-file stability but NO LONGER
-# used for pane resolution — sessions get renamed/recreated, so we scan all
-# sessions via `list-panes -a` and pick by cmd=claude + cwd=CONSUMER_DIR.
-TMUX_WINDOW = os.environ.get("CLAUDE_TGBOT_TMUX_WINDOW", "")
 ESCALATE_CHAT = os.environ.get("CLAUDE_TGBOT_ESCALATE_CHAT", "").strip()
 
 # ~/.claude/projects/ encodes the project cwd as a single-segment name.
@@ -193,9 +189,9 @@ def resolve_claude_pane() -> str | None:
        `ps -o command=` output of every descendant for the literal
        string "claude". If any descendant matches, claim that pane.
 
-    We used to target `-t TMUX_WINDOW`, but sessions get renamed/recreated
-    between reboots and hardcoded targets break silently. `-a` scans all
-    sessions; the cmd/descendant match keeps it unambiguous.
+    No fixed tmux target: sessions get renamed/recreated between reboots and
+    a hardcoded one breaks silently. `-a` scans all sessions; the
+    cmd/descendant match keeps it unambiguous.
     """
     try:
         out = subprocess.check_output(
@@ -423,7 +419,7 @@ _resolve_state: dict[str, float | bool] = {"fail_since": 0.0, "alerted": False}
 
 # Set by SIGUSR1 handler to force a /clear on the next main-loop tick.
 # Use case: manual test of the scrub flow without waiting for idle/turn-cap.
-#   systemctl --user kill -s SIGUSR1 claude-<consumer>-aup-watchdog.service
+#   systemctl --user kill -s SIGUSR1 claude-tgbot-<name>-watchdog.service
 _manual_fire = False
 
 
@@ -433,15 +429,10 @@ def _handle_sigusr1(_signum, _frame) -> None:
     _emit("SIGUSR1 received — will fire /clear + scrub on next tick")
 
 
-def fire_clear(
-    reason: str,
-    *,
-    force: bool = False,
-) -> bool:
+def fire_clear(reason: str) -> bool:
     """Inject /clear + scrub into the claude pane. Callers gate on their own
     trigger conditions (AUP / CTX / IDLE / SIGUSR1); this function is the
-    bare mechanism. `force=True` is reserved for SIGUSR1 (currently only
-    semantic, kept as an explicit operator-intent signal)."""
+    bare mechanism."""
     pane = resolve_claude_pane()
     now = time.time()
     if pane is None:
@@ -543,7 +534,7 @@ def main() -> int:
             global _manual_fire
             if _manual_fire:
                 _manual_fire = False
-                if fire_clear("MANUAL SIGUSR1", force=True):
+                if fire_clear("MANUAL SIGUSR1"):
                     last_fire = now
                     turns_since_clear = 0
                     fired_this_tick = True

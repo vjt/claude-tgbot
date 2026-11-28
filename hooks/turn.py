@@ -8,10 +8,10 @@ Stop: the events that reached the agent mid-turn (they are in the transcript, ne
 their 👀 now, and busy.json goes.
 --seen <consumer>: the same as UserPromptSubmit for the lines on stdin. claude-watchd runs it as a
 watch's "seen" command when it hands lines to the agent mid-turn, so the 👀 lands then, not at Stop:
-    {"name": "tg", "command": "tail -F …", "seen": ["python3", "~/code/claude-tgbot/hooks/turn.py", "--seen", "/path/to/consumer"]}
+    {"name": "tg", "command": "tail -F …", "seen": ["python3", "/path/to/claude-tgbot/hooks/turn.py", "--seen", "/path/to/consumer"]}
 
 Wire it in the agent's .claude/settings.json, on both events:
-    {"type": "command", "command": "python3 ~/code/claude-tgbot/hooks/turn.py /path/to/consumer"}
+    {"type": "command", "command": "python3 /path/to/claude-tgbot/hooks/turn.py /path/to/consumer"}
 
 It never holds the turn up: the reactions leave from a detached child, it prints nothing (a
 UserPromptSubmit hook's stdout would land in the agent's context), and every error is swallowed.
