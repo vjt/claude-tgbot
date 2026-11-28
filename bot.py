@@ -137,10 +137,15 @@ MODELS = [m for m in _models if MODEL_NAME.match(m)]
 BAD_MODELS = [m for m in _models if not MODEL_NAME.match(m)]  # reported at start
 if MODELS:
     RESERVED_COMMANDS.add("model")
+# The agent's context window in tokens, for the percentage /status shows; 0 = guess from the model id.
+try:
+    CTX_WINDOW = max(0, int(ENV.get("TELEGRAM_CTX_WINDOW") or 0))
+except ValueError:
+    CTX_WINDOW = 0
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
 AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
-# Claude Code's transcripts of that dir, for the model /model shows: every non-alphanumeric character
-# of the path becomes "-" (bin/encode-project-dir.sh).
+# Claude Code's transcripts of that dir, for the model /model shows and the context /status shows:
+# every non-alphanumeric character of the path becomes "-" (bin/encode-project-dir.sh).
 TRANSCRIPTS = (Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")) / "projects"
                / re.sub(r"[^A-Za-z0-9]", "-", str(AGENT_DIR)))
 
@@ -538,15 +543,19 @@ def _model_agent(name: str) -> str:
     return T("model.sent", name=name)
 
 
-def _current_model() -> str:
-    """The model of the agent's last reply, from its newest transcript; "" if none is readable."""
+CTX_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _last_reply() -> tuple[str, int]:
+    """The model of the agent's last reply and the context it read (tokens), from its newest
+    transcript; ("", 0) if none is readable."""
     try:
         newest = max(TRANSCRIPTS.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
         with open(newest, "rb") as f:
             f.seek(max(0, newest.stat().st_size - 512 * 1024))
             tail = f.read()
     except (OSError, ValueError):
-        return ""
+        return "", 0
     for raw in reversed(tail.splitlines()):
         if b'"assistant"' not in raw:
             continue
@@ -554,10 +563,29 @@ def _current_model() -> str:
             rec = json.loads(raw)
         except ValueError:
             continue
-        model = (rec.get("message") or {}).get("model") if rec.get("type") == "assistant" else None
+        if rec.get("type") != "assistant" or rec.get("isSidechain"):
+            continue
+        msg = rec.get("message") or {}
+        model = msg.get("model")
         if model and model != "<synthetic>":
-            return model
-    return ""
+            usage = msg.get("usage") or {}
+            return model, sum(usage.get(k) or 0 for k in CTX_KEYS)
+    return "", 0
+
+
+def _current_model() -> str:
+    return _last_reply()[0]
+
+
+def _ctx_text() -> str:
+    """How full the agent's context is. Transcripts do not record the window: TELEGRAM_CTX_WINDOW,
+    else a "[1m]" model id means 1M, else 200k."""
+    model, ctx = _last_reply()
+    if not ctx:
+        return ""
+    window = CTX_WINDOW or (1_000_000 if "[1m]" in model.lower() else 200_000)
+    return T("status.ctx", pct=round(ctx * 100 / window), used=f"{ctx // 1000}k",
+             window=f"{window // 1_000_000}M" if window % 1_000_000 == 0 else f"{window // 1000}k")
 
 
 def _model_view() -> tuple[str, InlineKeyboardMarkup]:
@@ -625,6 +653,8 @@ def _status_text(admin: bool) -> str:
         text = T("status.working", took=took.strip()) + (f": {what}" if admin and what else "")
     else:
         text = T("status.idle")
+    ctx = _ctx_text()
+    text += "\n" + ctx if ctx else ""
     try:
         seen = set(json.loads(REACTED_FILE.read_text())["ids"])
     except (OSError, ValueError, KeyError, TypeError):
@@ -1104,10 +1134,11 @@ async def _post_init(app: Application) -> None:
     # registered (kept as it is).
     try:
         cmds = list(await app.bot.get_my_commands())
+        # the everyday ones first, the admin ones after
+        names = (["clear"] if CLEAR_CMD else []) + ["status", "stop", "users", "chats", "allow"] + (
+            ["model"] if MODELS else [])
         ours = ([BotCommand(USAGE_CMD, T("cmd.usage"))] if USAGE else []) + [
-            BotCommand(c, T(f"cmd.{c}")) for c in ("stop", "status", "users", "chats", "allow")] + (
-            [BotCommand("clear", T("cmd.clear"))] if CLEAR_CMD else []) + (
-            [BotCommand("model", T("cmd.model"))] if MODELS else [])
+            BotCommand(c, T(f"cmd.{c}")) for c in names]
         mine = {c.command for c in ours}
         # the usage command an earlier run registered, in any language, when this one does not
         stale = {(strings.text(lang, "usage.command"), strings.text(lang, "cmd.usage")) for lang in strings.LANGS}

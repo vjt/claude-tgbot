@@ -48,6 +48,7 @@ EN = {
     "status.no_agent": "🔴 agent not found: no claude in tmux in that folder",
     "status.working": "🟡 working for {took}",
     "status.idle": "🟢 idle, waiting",
+    "status.ctx": "🧠 context {pct}% ({used} of {window})",
     "status.queued_one": "📥 queued: {n} message",
     "status.queued_many": "📥 queued: {n} messages",
     # /chats, /allow
@@ -138,6 +139,7 @@ IT = {
     "status.no_agent": "🔴 agente non trovato: nessun claude in tmux in quella cartella",
     "status.working": "🟡 sta lavorando da {took}",
     "status.idle": "🟢 fermo, in attesa",
+    "status.ctx": "🧠 contesto {pct}% ({used} di {window})",
     "status.queued_one": "📥 in coda: {n} messaggio",
     "status.queued_many": "📥 in coda: {n} messaggi",
     "chats.none": "Nessun gruppo: ascolto solo i DM di chi è in allowlist. Per aggiungerne uno: /allow@{bot} nel gruppo.",
