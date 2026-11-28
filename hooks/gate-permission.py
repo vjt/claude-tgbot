@@ -236,9 +236,31 @@ REDIR = re.compile(r"^(?:\d|&)?>>?(.*)$")
 SINKS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
 
 
+def _words(seg):
+    """Split on whitespace outside quotes, quotes and backslashes kept: in `grep 'a > b' f` the `>` is part of
+    the pattern, not a redirection (a plain str.split() made it one, and asked for a Write on `b'`)."""
+    words, cur, q, i = [], [], None, 0
+    while i < len(seg):
+        c = seg[i]
+        if c == "\\" and q != "'":
+            cur.append(seg[i:i + 2]); i += 2; continue
+        if q:
+            q = None if c == q else q
+        elif c in "'\"":
+            q = c
+        elif c.isspace():
+            if cur:
+                words.append("".join(cur)); cur.clear()
+            i += 1; continue
+        cur.append(c); i += 1
+    if cur:
+        words.append("".join(cur))
+    return words
+
+
 def _simple(seg):
     """-> (command words to match, output-redirect targets), or None when there is no command to check."""
-    words = seg.split()
+    words = _words(seg)
     while words and words[0] in KEYWORDS | {"done", "fi", "esac", "}"}:
         words.pop(0)
     while words and words[-1] in CLOSERS - {"then", "else", "do"}:
