@@ -25,7 +25,6 @@ from pathlib import Path
 
 EVENT = re.compile(r"(?:^|\] |\\n|>)(?:MSG|VOICE|PHOTO|DOCUMENT|COMMAND) (-?\d+) (\d+) ", re.M)
 TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
-TAIL = 512 * 1024  # transcript bytes scanned at Stop
 KEEP = 500  # reacted messages remembered, so none gets a second call
 
 
@@ -76,13 +75,30 @@ def _read(path: Path) -> dict:
 
 
 def _tail(path: str | None) -> str:
+    """What reached the agent mid-turn in the transcript, from the prompt that opened this turn on:
+    hook context (claude-watchd's PostToolBatch) and queued prompts. Never tool output, which may
+    quote events it only read. Whole turn, not a byte window: screenshots make a turn megabytes."""
     try:
         with open(path, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - TAIL))
-            return f.read().decode("utf-8", "ignore")
+            rows = f.read().decode("utf-8", "ignore").splitlines()
     except (OSError, TypeError):
         return ""
+    out = []
+    for row in reversed(rows):
+        if '"attachment"' not in row and '"type":"user"' not in row:
+            continue
+        try:
+            d = json.loads(row)
+        except ValueError:
+            continue
+        if d.get("type") == "user" and isinstance((d.get("message") or {}).get("content"), str):
+            break  # the prompt this turn started with
+        a = d.get("attachment") or {}
+        if a.get("type") == "hook_additional_context":
+            out += [str(c) for c in a.get("content") or []]
+        elif a.get("type") == "queued_command":
+            out.append(str(a.get("prompt") or ""))
+    return "\n".join(out)
 
 
 if __name__ == "__main__":
