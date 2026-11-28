@@ -48,6 +48,7 @@ Single external dependency for the bridge: `python-telegram-bot`. `tg-send`, the
 | `bot.stdout.log` | the event stream | the service |
 | `bot.log` | raw log: in, out, denied | the bridge |
 | `inbox/` | downloaded attachments | the bridge |
+| `outbox/` | what the agent sends with `tg-send`: message bodies, files | the agent |
 | `perm/` | pending permission requests and their answers | hooks + bridge |
 | `busy.json`, `reacted.json` | "typing…" chats, messages that got 👀 | `turn.py` |
 | `scrub_prompt.txt` | optional: typed into the pane after each `/clear` | you |
@@ -64,6 +65,7 @@ Every key the code reads is in [`.env.example`](.env.example), one line each. Th
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | required |
 | `TELEGRAM_LANG` | `en` | `it` for Italian; every text the bridge and the hooks write is in [`strings.py`](strings.py) |
+| `TELEGRAM_KEEP_DAYS` | `30` | files in `inbox/` and `outbox/` older than this are deleted, at start and then daily; `0` keeps them forever |
 | `TELEGRAM_KEEP_PENDING` | off | `1` delivers what arrived while the bridge was down (Telegram keeps it 24 h); otherwise the bridge starts with `drop_pending_updates` and those messages are lost |
 | `TELEGRAM_AGENT_DIR` | the consumer dir | where the agent's `claude` runs, for `/stop` and `/status` |
 | `TELEGRAM_PERM_WAIT` | `300` | seconds a permission DM waits for a tap |

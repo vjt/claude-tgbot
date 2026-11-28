@@ -64,6 +64,9 @@ CONSUMER_DIR = Path(_consumer_dir).resolve()
 ENV_FILE = CONSUMER_DIR / ".env"
 LOG_FILE = CONSUMER_DIR / "bot.log"
 INBOX = CONSUMER_DIR / "inbox"
+# Where the agent writes what it sends with tg-send. Both dirs grow forever otherwise (one consumer: 1.5 GB
+# in seven months), so files older than KEEP_DAYS go, once at start and then daily.
+OUTBOX = CONSUMER_DIR / "outbox"
 
 # The bot interprets six commands directly: /start (identity bootstrap), /stop
 # (interrupt the agent's turn), /status (is it working, what is queued), /users,
@@ -113,6 +116,8 @@ T = strings.using(ENV.get("TELEGRAM_LANG") or os.environ.get("TELEGRAM_LANG"))
 # calls an undocumented endpoint. Off: no command, nothing reserved, no budget warning, nothing loaded.
 USAGE = Usage({**os.environ, **ENV}) if (ENV.get("TELEGRAM_USAGE") or os.environ.get("TELEGRAM_USAGE")) == "1" else None
 USAGE_CMD = T("usage.command")  # /usage, /bolletta in Italian
+_keep = ENV.get("TELEGRAM_KEEP_DAYS") or os.environ.get("TELEGRAM_KEEP_DAYS") or "30"
+KEEP_DAYS = int(_keep) if _keep.isdigit() else None  # 0 = keep forever; None = bad value, reported at start
 if USAGE:
     RESERVED_COMMANDS.add(USAGE_CMD)
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
@@ -849,6 +854,40 @@ async def _on_perm(update: Update) -> None:
 # ---- App bootstrap ------------------------------------------------------
 
 
+def _sweep(days: int, now: float | None = None) -> tuple[int, int]:
+    """Delete files older than `days` under inbox/ and outbox/, then the directories that emptied.
+    A directory that is empty but recent stays: the agent may have just made it for a batch."""
+    cutoff = (time.time() if now is None else now) - days * 86400
+    files = size = 0
+    emptied: set[Path] = set()
+    for root in (INBOX, OUTBOX):
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*"), reverse=True):  # children before their directory
+            try:
+                st = p.lstat()
+                if p.is_dir() and not p.is_symlink():
+                    if not any(p.iterdir()) and (p in emptied or st.st_mtime < cutoff):
+                        p.rmdir()
+                        emptied.add(p.parent)
+                elif st.st_mtime < cutoff:
+                    p.unlink()
+                    files += 1
+                    size += st.st_size
+                    emptied.add(p.parent)
+            except OSError as e:
+                log("*", f"sweep: {p}: {e!r}")
+    return files, size
+
+
+async def _sweep_loop() -> None:
+    while True:
+        files, size = await asyncio.to_thread(_sweep, KEEP_DAYS)
+        if files:
+            log("*", f"sweep: {files} files older than {KEEP_DAYS} days, {size // (1024 * 1024)} MB")
+        await asyncio.sleep(86400)
+
+
 async def _post_init(app: Application) -> None:
     # Register the bridge's own commands so Telegram lists them, together after whatever the consumer
     # registered (kept as it is).
@@ -865,6 +904,8 @@ async def _post_init(app: Application) -> None:
     except Exception as e:
         log("*", f"set_my_commands failed: {e!r}")
     app.create_task(_typing_loop(app))
+    if KEEP_DAYS:
+        app.create_task(_sweep_loop())
     emit("READY")
     log("*", "READY")
 
@@ -890,6 +931,8 @@ def main() -> int:
             log("*", f"{key} in .env ignored")
     if not _admins():
         emit("ERROR", "config", "no admin in users.json: nobody can manage the bridge")
+    if KEEP_DAYS is None:
+        emit("ERROR", "config", f"TELEGRAM_KEEP_DAYS={_keep!r} is not a number of days: inbox/ and outbox/ are kept")
     builder =ApplicationBuilder().token(TOKEN).post_init(_post_init)
     if LOCAL_MODE:
         builder = (
