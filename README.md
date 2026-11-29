@@ -139,7 +139,7 @@ ERROR     <stage> <detail>
 FATAL     <detail>                                         (the bridge is exiting)
 ```
 
-A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>` after `role=`: the message it answers, or the part the sender quoted, at most 200 characters. Text fields are JSON-encoded so newlines and quotes survive one-line emission. `caption=` appears only when the sender wrote text under the attachment. Anything else (sticker, video, location…) arrives as a `MSG` whose text names it, e.g. `"[Sticker]"`. `CALLBACK` is for buttons the agent sent with `--keyboard`; the bridge's own buttons (permissions, `/users`, `/chats`) never reach it.
+A forward carries `fwd_from=<username> fwd_id=<id>` after `role=`: who wrote it (`fwd_id=hidden` when they hide forwards; `user=` is who forwarded it). A reply also carries `reply_to=<msg_id> reply_from=<username> reply_text=<json>` after `role=`: the message it answers, or the part the sender quoted, at most 200 characters. Text fields are JSON-encoded so newlines and quotes survive one-line emission. `caption=` appears only when the sender wrote text under the attachment. Anything else (sticker, video, location…) arrives as a `MSG` whose text names it, e.g. `"[Sticker]"`. `CALLBACK` is for buttons the agent sent with `--keyboard`; the bridge's own buttons (permissions, `/users`, `/chats`) never reach it.
 
 ### Listening: watchd
 

@@ -247,7 +247,8 @@ def _username_of(update: Update) -> str:
 
 def _tail(update: Update) -> str:
     """Common trailing fields for emitted events: user + role, and for a reply the message it answers:
-    reply_to=<msg_id> reply_from=<username> reply_text=<json, the quoted part if any, at most 200 chars>.
+    reply_to=<msg_id> reply_from=<username> reply_text=<json, the quoted part if any, at most 200 chars>;
+    for a forward who wrote it: fwd_from=<username> fwd_id=<user or chat id | hidden>.
     Without them the agent cannot tell which of its messages a reply is about."""
     u = update.effective_user
     role = _role_of(u.id) if u else "none"
@@ -258,6 +259,18 @@ def _tail(update: Update) -> str:
         who = (rt.from_user.username or rt.from_user.first_name) if rt.from_user else "?"
         quoted = m.quote.text if m.quote else (rt.text or rt.caption or "")
         tail += f" reply_to={rt.message_id} reply_from={who} reply_text={_one_line(quoted[:200])}"
+    fo = m.forward_origin if m else None
+    if fo:
+        # who wrote a forwarded message: user= is whoever forwarded it. A user who hides forwards
+        # comes with a name only, no id.
+        src = getattr(fo, "sender_user", None)
+        chat = getattr(fo, "sender_chat", None) or getattr(fo, "chat", None)
+        if src:
+            tail += f" fwd_from={src.username or src.first_name} fwd_id={src.id}"
+        elif chat:
+            tail += f" fwd_from={chat.username or _one_line(chat.title)} fwd_id={chat.id}"
+        else:
+            tail += f" fwd_from={_one_line(getattr(fo, 'sender_user_name', '?'))} fwd_id=hidden"
     return tail
 
 
