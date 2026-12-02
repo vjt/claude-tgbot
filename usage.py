@@ -17,6 +17,8 @@ When the tokens run out: at the pace of the last PACE_WINDOW hours, not of the w
 heavy early in the week and slows down later, so the week's average cries wolf). Every fetch leaves a
 (time, weekly percent, reset) sample in the bridge's samples file; the pace is the slope from the
 sample nearest PACE_WINDOW ago, if one is at least PACE_MIN old, else the week's average.
+With a pace, the verdict follows it too: over when the tokens run out before the reset, at risk when
+they run out within PACE_RISK after it; the line is only the fallback, and a number in the report.
 
 Tokens are not the only reason the agent stays silent: Anthropic itself can be down. service() reads
 the public status page (status.anthropic.com, no token) for the components the agent needs
@@ -48,6 +50,7 @@ REPEAT = 3600  # the same warning again in the same chat after this long
 PACE_WINDOW = 12 * 3600  # the pace is measured over about this long
 PACE_MIN = 6 * 3600  # a sample younger than this gives no pace: the week's average instead
 SAMPLE_EVERY = 600  # one sample per this long is plenty
+PACE_RISK = 12 * 3600  # running out this soon after the reset = at risk
 
 OK, RISK, OVER, OUT = 0, 1, 2, 3
 # statuspage component status -> level; any other status but "operational" counts as RISK.
@@ -179,6 +182,17 @@ class Usage:
             if pct >= 100:
                 level = max(level, OUT)
                 parts.append(self.t("usage.used_up", label=label) + when)
+            elif kind == "weekly_all" and reset and (pace := self._pace(pct, reset, now)):
+                rate, hours = pace
+                end = now + (100 - pct) / rate if rate > 0 else float("inf")
+                if end < reset + PACE_RISK:
+                    over = end < reset
+                    level = max(level, OVER if over else RISK)
+                    text = self.t("usage.pace_over" if over else "usage.pace_risk", label=label)
+                    if not short:
+                        text += self.t("usage.detail", pct=pct, line=self.ceiling(reset, now)) + when
+                    parts.append(text + (self._dry(pct, reset, now) if over else
+                                         self.t("usage.pace_after", h=hours, day=self._day(end), at=self._at(end))))
             elif kind == "weekly_all" and reset:
                 line = self.ceiling(reset, now)
                 if pct > line - RISK_MARGIN:
