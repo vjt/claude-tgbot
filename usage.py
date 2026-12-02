@@ -15,7 +15,8 @@ The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (def
 
 When the tokens run out: at the pace of the last PACE_WINDOW hours, not of the week so far (use is
 heavy early in the week and slows down later, so the week's average cries wolf). Every fetch leaves a
-(time, weekly percent, reset) sample in the bridge's samples file; the pace is the slope from the
+(time, weekly percent, reset) sample in the bridge's samples file, and the bridge fetches every
+SAMPLE_EVERY on its own, so the samples are there whether anyone asks or not; the pace is the slope from the
 sample nearest PACE_WINDOW ago, if one is at least PACE_MIN old, else the week's average.
 With a pace, the verdict follows it too: over when the tokens run out before the reset, at risk when
 they run out within PACE_RISK after it; the line is only the fallback, and a number in the report.

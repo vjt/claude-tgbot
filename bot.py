@@ -49,7 +49,7 @@ from telegram.ext import (
 )
 
 import strings
-from usage import OK, OUT, Usage
+from usage import OK, OUT, SAMPLE_EVERY, Usage
 
 # Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
@@ -1171,6 +1171,15 @@ async def _sweep_loop() -> None:
         await asyncio.sleep(86400)
 
 
+async def _usage_loop() -> None:
+    """A usage sample every SAMPLE_EVERY whether anyone asks or not: the 12-hour pace needs them."""
+    while True:
+        data = await asyncio.to_thread(USAGE.fetch)
+        if isinstance(data, str):
+            log("*", f"usage sample: {data}")
+        await asyncio.sleep(SAMPLE_EVERY)
+
+
 async def _post_init(app: Application) -> None:
     # Register the bridge's own commands so Telegram lists them, together after whatever the consumer
     # registered (kept as it is).
@@ -1192,6 +1201,8 @@ async def _post_init(app: Application) -> None:
     app.create_task(_typing_loop(app))
     if KEEP_DAYS:
         app.create_task(_sweep_loop())
+    if USAGE:
+        app.create_task(_usage_loop())
     emit("READY")
     log("*", "READY")
 
