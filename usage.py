@@ -13,13 +13,19 @@ from this side would rotate it under the live session.
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
 ~/.claude/usage.py) when that file exists, else a straight line from 0% to 100% over the week.
 
-When the tokens run out: at the pace of the last PACE_WINDOW hours, not of the week so far (use is
-heavy early in the week and slows down later, so the week's average cries wolf). Every fetch leaves a
-(time, weekly percent, reset) sample in the bridge's samples file, and the bridge fetches every
-SAMPLE_EVERY on its own, so the samples are there whether anyone asks or not; the pace is the slope from the
-sample nearest PACE_WINDOW ago, if one is at least PACE_MIN old, else the week's average.
-With a pace, the verdict follows it too: over when the tokens run out before the reset, at risk when
-they run out within PACE_RISK after it; the line is only the fallback, and a number in the report.
+Every fetch leaves a (time, weekly percent, reset) sample in the bridge's samples file, and the
+bridge fetches every SAMPLE_EVERY on its own, so the samples are there whether anyone asks or not.
+
+The verdict is the day's budget: what is left of the week at midnight (TELEGRAM_TZ), shared over the
+time left to the reset in proportion to today's share of it (a full day in mid-week, the hours from the
+week's start to midnight on its first day, everything left on its last). Spent today = the percent now
+minus the percent at midnight (the sample nearest it). Over the day's budget = over, past DAY_RISK of it
+= at risk. Overspend today and tomorrow's budget shrinks, and the other way round. Without a sample near
+midnight (the bridge was down), the week's line decides as before.
+
+When the tokens run out, as information: at the pace of the last PACE_WINDOW (a whole day-night cycle,
+so the hour you look does not bias it), from the sample nearest PACE_WINDOW ago if one is at least
+PACE_MIN old, else the week's average.
 
 Tokens are not the only reason the agent stays silent: Anthropic itself can be down. service() reads
 the public status page (status.anthropic.com, no token) for the components the agent needs
@@ -48,10 +54,11 @@ CACHE_TTL = 120  # seconds: one fetch serves a burst of messages
 RISK_MARGIN = 5  # weekly within this many points of the line = at risk
 SESSION_RISK = 80  # 5h window at or above this percent = at risk
 REPEAT = 3600  # the same warning again in the same chat after this long
-PACE_WINDOW = 12 * 3600  # the pace is measured over about this long
-PACE_MIN = 6 * 3600  # a sample younger than this gives no pace: the week's average instead
+PACE_WINDOW = 24 * 3600  # the pace is measured over about this long: one day-night cycle
+PACE_MIN = 12 * 3600  # a sample younger than this gives no pace: the week's average instead
 SAMPLE_EVERY = 600  # one sample per this long is plenty
-PACE_RISK = 12 * 3600  # running out this soon after the reset = at risk
+MIDNIGHT_SLACK = 1800  # the midnight sample may be this far from midnight
+DAY_RISK = 0.8  # this share of the day's budget spent = at risk
 
 OK, RISK, OVER, OUT = 0, 1, 2, 3
 # statuspage component status -> level; any other status but "operational" counts as RISK.
@@ -183,17 +190,15 @@ class Usage:
             if pct >= 100:
                 level = max(level, OUT)
                 parts.append(self.t("usage.used_up", label=label) + when)
-            elif kind == "weekly_all" and reset and (pace := self._pace(pct, reset, now)):
-                rate, hours = pace
-                end = now + (100 - pct) / rate if rate > 0 else float("inf")
-                if end < reset + PACE_RISK:
-                    over = end < reset
+            elif kind == "weekly_all" and reset and (today := self._today(pct, reset, now)):
+                spent, budget = today
+                if spent > DAY_RISK * budget:
+                    over = spent > budget
                     level = max(level, OVER if over else RISK)
-                    text = self.t("usage.pace_over" if over else "usage.pace_risk", label=label)
+                    text = self.t("usage.day_over" if over else "usage.day_risk", spent=spent, budget=budget)
                     if not short:
-                        text += self.t("usage.detail", pct=pct, line=self.ceiling(reset, now)) + when
-                    parts.append(text + (self._dry(pct, reset, now) if over else
-                                         self.t("usage.pace_after", h=hours, day=self._day(end), at=self._at(end))))
+                        text += ", " + label + self.t("usage.detail", pct=pct, line=self.ceiling(reset, now)) + when
+                    parts.append(text + self._dry(pct, reset, now))
             elif kind == "weekly_all" and reset:
                 line = self.ceiling(reset, now)
                 if pct > line - RISK_MARGIN:
@@ -224,6 +229,8 @@ class Usage:
             if kind == "weekly_all" and reset:
                 extra = self.t("usage.line", line=self.ceiling(reset, now))
             lines.append(f"{label} {pct:.0f}%{extra} — {self._when(reset, now)}")
+            if kind == "weekly_all" and reset and (today := self._today(pct, reset, now)):
+                lines.append(self.t("usage.today", spent=today[0], budget=today[1]))
         if not lines:
             return self.t("usage.no_limits")
         _, warn = self.status(data, now, short=True)
@@ -241,6 +248,21 @@ class Usage:
             self._warned[chat_id] = (level, now)
             return True
         return False
+
+    def _today(self, pct: float, reset: float, now: float) -> tuple[float, float] | None:
+        """(percent spent today, today's budget), or None without a sample near midnight."""
+        midnight = datetime.fromtimestamp(now, self.tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        start = midnight
+        if start <= reset - WEEK:  # the week began today
+            start, was = reset - WEEK, 0.0
+        else:
+            near = [s for s in self.samples if abs(s[2] - reset) < 3600 and abs(s[0] - start) <= MIDNIGHT_SLACK]
+            if not near:
+                return None
+            was = min(near, key=lambda s: abs(s[0] - start))[1]
+        end = min(midnight + 86400, reset)  # today's share of the time left: a DST day is off by an hour, no matter
+        budget = (100 - was) * (end - start) / (reset - start) if reset > start else 100 - was
+        return pct - was, budget
 
     def _pace(self, pct: float, reset: float, now: float) -> tuple[float, int] | None:
         """(percent per second, hours it was measured over) from the sample nearest PACE_WINDOW ago,
