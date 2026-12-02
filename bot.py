@@ -119,7 +119,7 @@ T = strings.using(ENV.get("TELEGRAM_LANG") or os.environ.get("TELEGRAM_LANG"))
 
 # The Claude plan usage (usage.py), opt-in with TELEGRAM_USAGE=1: it reads Claude Code's OAuth token and
 # calls an undocumented endpoint. Off: no command, nothing reserved, no budget warning, nothing loaded.
-USAGE = Usage({**os.environ, **ENV}) if (ENV.get("TELEGRAM_USAGE") or os.environ.get("TELEGRAM_USAGE")) == "1" else None
+USAGE = Usage({**os.environ, **ENV}, str(CONSUMER_DIR / "usage-samples.json")) if (ENV.get("TELEGRAM_USAGE") or os.environ.get("TELEGRAM_USAGE")) == "1" else None
 USAGE_CMD = T("usage.command")  # /usage, /bolletta in Italian
 _keep = ENV.get("TELEGRAM_KEEP_DAYS") or os.environ.get("TELEGRAM_KEEP_DAYS") or "30"
 KEEP_DAYS = int(_keep) if _keep.isdigit() else None  # 0 = keep forever; None = bad value, reported at start

@@ -13,6 +13,11 @@ from this side would rotate it under the live session.
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
 ~/.claude/usage.py) when that file exists, else a straight line from 0% to 100% over the week.
 
+When the tokens run out: at the pace of the last PACE_WINDOW hours, not of the week so far (use is
+heavy early in the week and slows down later, so the week's average cries wolf). Every fetch leaves a
+(time, weekly percent, reset) sample in the bridge's samples file; the pace is the slope from the
+sample nearest PACE_WINDOW ago, if one is at least PACE_MIN old, else the week's average.
+
 Tokens are not the only reason the agent stays silent: Anthropic itself can be down. service() reads
 the public status page (status.anthropic.com, no token) for the components the agent needs
 (TELEGRAM_STATUS_COMPONENTS, comma-separated; default the API and Claude Code). A major outage counts
@@ -40,6 +45,9 @@ CACHE_TTL = 120  # seconds: one fetch serves a burst of messages
 RISK_MARGIN = 5  # weekly within this many points of the line = at risk
 SESSION_RISK = 80  # 5h window at or above this percent = at risk
 REPEAT = 3600  # the same warning again in the same chat after this long
+PACE_WINDOW = 12 * 3600  # the pace is measured over about this long
+PACE_MIN = 6 * 3600  # a sample younger than this gives no pace: the week's average instead
+SAMPLE_EVERY = 600  # one sample per this long is plenty
 
 OK, RISK, OVER, OUT = 0, 1, 2, 3
 # statuspage component status -> level; any other status but "operational" counts as RISK.
@@ -47,7 +55,7 @@ SERVICE = {"degraded_performance": OK, "under_maintenance": RISK, "partial_outag
 
 
 class Usage:
-    def __init__(self, env: dict[str, str]):
+    def __init__(self, env: dict[str, str], samples: str | None = None):
         self.creds = os.path.expanduser(env.get("TELEGRAM_USAGE_CREDS") or "~/.claude/.credentials.json")
         self.t = strings.using(env.get("TELEGRAM_LANG"))
         tz = env.get("TELEGRAM_TZ")
@@ -57,6 +65,13 @@ class Usage:
         self.components = {c.strip() for c in (env.get("TELEGRAM_STATUS_COMPONENTS") or COMPONENTS).split(",") if c.strip()}
         self._status_cache: tuple[float, list | None] = (0.0, None)
         self._warned: dict[int, tuple[int, float]] = {}  # chat_id -> (level, when)
+        self.samples_path = samples
+        self.samples: list[tuple[float, float, float]] = []  # (when, weekly percent, reset)
+        try:
+            with open(samples) as f:
+                self.samples = [tuple(map(float, s)) for s in json.load(f)]
+        except (TypeError, OSError, ValueError):
+            pass
 
     # ---- data ------------------------------------------------------------
 
@@ -84,7 +99,29 @@ class Usage:
         if not isinstance(data, dict):
             return self.t("usage.bad_answer")
         self._cache = (time.time(), data)
+        self._sample(data, time.time())
         return data
+
+    def _sample(self, data: dict, now: float) -> None:
+        """Keep this fetch's weekly percent, only for the current week and the last two windows."""
+        week = [(pct, reset) for kind, pct, reset, _ in self.limits(data) if kind == "weekly_all" and reset]
+        if not week:
+            return
+        pct, reset = week[0]
+        keep = [s for s in self.samples if abs(s[2] - reset) < 3600 and now - s[0] < 2 * PACE_WINDOW]
+        if keep and now - keep[-1][0] < SAMPLE_EVERY:
+            self.samples = keep
+            return
+        self.samples = keep + [(now, pct, reset)]
+        if not self.samples_path:
+            return
+        tmp = f"{self.samples_path}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.samples, f)
+            os.replace(tmp, self.samples_path)
+        except OSError:
+            pass
 
     def service(self) -> list[tuple[str, str]] | str:
         """(component, status) of the watched Anthropic components that are not operational, or an
@@ -190,16 +227,33 @@ class Usage:
             return True
         return False
 
+    def _pace(self, pct: float, reset: float, now: float) -> tuple[float, int] | None:
+        """(percent per second, hours it was measured over) from the sample nearest PACE_WINDOW ago,
+        or None when no sample of this week is at least PACE_MIN old."""
+        old = [s for s in self.samples if abs(s[2] - reset) < 3600 and now - s[0] >= PACE_MIN]
+        if not old:
+            return None
+        at, was, _ = min(old, key=lambda s: abs(now - s[0] - PACE_WINDOW))
+        return (pct - was) / (now - at), round((now - at) / 3600)
+
     def _dry(self, pct: float, reset: float, now: float) -> str:
-        """At the pace of the week so far: when the tokens run out, if that is before the reset, and for
-        how long the agent then stays without."""
-        elapsed = now - (reset - WEEK)
-        if pct <= 0 or elapsed <= 0:
+        """At the pace of the last hours (or of the week so far, without samples): when the tokens run
+        out, if that is before the reset, and for how long the agent then stays without."""
+        pace = self._pace(pct, reset, now)
+        if pace:
+            rate, hours = pace
+        else:
+            elapsed = now - (reset - WEEK)
+            if pct <= 0 or elapsed <= 0:
+                return ""
+            rate, hours = pct / elapsed, 0
+        if rate <= 0:
             return ""
-        end = now + (100 - pct) * elapsed / pct
+        end = now + (100 - pct) / rate
         if end >= reset:
             return ""
-        return self.t("usage.dry", day=self._day(end), at=self._at(end), span=self._span(reset - end))
+        key, extra = ("usage.dry_recent", {"h": hours}) if hours else ("usage.dry", {})
+        return self.t(key, day=self._day(end), at=self._at(end), span=self._span(reset - end), **extra)
 
     def _when(self, reset: float | None, now: float) -> str:
         if not reset:
