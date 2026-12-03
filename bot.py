@@ -178,7 +178,7 @@ GET_FILE_READ_TIMEOUT = 900.0
 USERS_FILE = CONSUMER_DIR / "users.json"
 CHATS_FILE = CONSUMER_DIR / "chats.json"
 ROLES = ("admin", "publisher", "viewer")
-CHATS_DATA = re.compile(r"^chats:rm:(-?\d+)$")
+CHATS_DATA = re.compile(r"^chats:(rm|addr):(-?\d+)$")
 # users: from the /users list (redrawn after the tap), access: from an access request (the message notes it)
 USERS_DATA = re.compile(r"^(users|access):(publisher|viewer|rm):(\d+)$")
 
@@ -760,9 +760,14 @@ def _chats_view(bot_username: str) -> tuple[str, InlineKeyboardMarkup | None]:
     if not CHATS:
         return T("chats.none", bot=bot_username), None
     text = "\n".join([T("chats.head")]
-                     + [f"• {_chat_title(v)} ({cid})" + (" @" if _addressed_only(cid) else "") for cid, v in CHATS.items()])
+                     + [f"• {_chat_title(v)} ({cid})" + (T("chats.addressed_mark") if _addressed_only(cid) else "")
+                        for cid, v in CHATS.items()])
+    # Per group: drop it, and switch between everything and only what is meant for the bot (addressed_only).
     return text, InlineKeyboardMarkup(
-        [[InlineKeyboardButton(T("chats.drop", title=_chat_title(v)), callback_data=f"chats:rm:{cid}")] for cid, v in CHATS.items()])
+        [[InlineKeyboardButton(T("chats.drop", title=_chat_title(v)), callback_data=f"chats:rm:{cid}"),
+          InlineKeyboardButton(T("chats.to_all" if _addressed_only(cid) else "chats.to_addressed"),
+                               callback_data=f"chats:addr:{cid}")]
+         for cid, v in CHATS.items()])
 
 
 async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -800,18 +805,32 @@ async def on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _on_chats(update: Update) -> None:
-    """A tap on a /chats button: the group goes, the list is redrawn. Only an admin."""
+    """A tap on a /chats button: the group goes, or switches between everything and addressed_only; the
+    list is redrawn. Only an admin."""
     q = update.callback_query
     if _role_of(update.effective_user.id) != "admin":
         await q.answer(T("admins_only"), show_alert=True)
         return
-    cid = int(CHATS_DATA.match(q.data).group(1))
-    v = CHATS.pop(cid, None)
-    title = None if v is None else _chat_title(v)
-    if title is not None:
-        _save(CHATS_FILE, CHATS)
-        log("*", f"DISALLOW chat={cid} title={title!r} by={_username_of(update)}")
-    await q.answer(T("chats.dropped", title=title) if title is not None else T("chats.already_dropped"))
+    action, cid = CHATS_DATA.match(q.data).groups()
+    cid = int(cid)
+    if action == "addr":
+        v = CHATS.get(cid)
+        if v is None:
+            await q.answer(T("chats.already_dropped"))
+        else:
+            title, on = _chat_title(v), not _addressed_only(cid)
+            # Back to the plain title when off: chats.json stays as it was for groups that never used it.
+            CHATS[cid] = {"title": title, "addressed_only": True} if on else title
+            _save(CHATS_FILE, CHATS)
+            log("*", f"CHAT chat={cid} title={title!r} addressed_only={on} by={_username_of(update)}")
+            await q.answer(T("chats.now_addressed" if on else "chats.now_all", title=title))
+    else:
+        v = CHATS.pop(cid, None)
+        title = None if v is None else _chat_title(v)
+        if title is not None:
+            _save(CHATS_FILE, CHATS)
+            log("*", f"DISALLOW chat={cid} title={title!r} by={_username_of(update)}")
+        await q.answer(T("chats.dropped", title=title) if title is not None else T("chats.already_dropped"))
     text, kb = _chats_view(update.get_bot().username)
     try:
         await q.edit_message_text(text, reply_markup=kb)
