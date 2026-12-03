@@ -303,7 +303,44 @@ def _authorize(update: Update) -> tuple[bool, str]:
         return False, "user-not-allowed"
     if c.id not in CHATS and c.id not in USERS:
         return False, "chat-not-allowed"
+    if _addressed_only(c.id) and not _addressed(update):
+        return False, "not-addressed"
     return True, "ok"
+
+
+def _chat_title(v) -> str:
+    """A chats.json value: the title, or {"title": …, "addressed_only": true}."""
+    return v.get("title", "") if isinstance(v, dict) else v
+
+
+def _addressed_only(cid: int) -> bool:
+    v = CHATS.get(cid)
+    return isinstance(v, dict) and bool(v.get("addressed_only"))
+
+
+def _addressed(update: Update) -> bool:
+    """Meant for this bot: names it (@bot, or a mention of it without a username), replies to one of its
+    messages, or is a /command@bot. For groups where the bot must be admin (Telegram's privacy mode then
+    delivers every message, and without admin it delivers no @mention either) but people talk among
+    themselves: their chatter would cost the agent a turn per message."""
+    if update.callback_query:  # a tap on one of the bot's own buttons
+        return True
+    m = update.effective_message
+    if not m:
+        return False
+    bot = update.get_bot()
+    me = f"@{bot.username}".lower()
+    rt = m.reply_to_message
+    if rt and rt.from_user and rt.from_user.id == bot.id:
+        return True
+    for ent, txt in {**m.parse_entities(), **m.parse_caption_entities()}.items():
+        if ent.type == "mention" and txt.lower() == me:
+            return True
+        if ent.type == "text_mention" and ent.user and ent.user.id == bot.id:
+            return True
+        if ent.type == "bot_command" and txt.lower().endswith(me):
+            return True
+    return False
 
 
 async def _deny(update: Update, kind: str) -> None:
@@ -314,7 +351,10 @@ async def _deny(update: Update, kind: str) -> None:
     c = update.effective_chat
     uid = u.id if u else 0
     cid = c.id if c else 0
-    log("*", f"DENIED {kind} user_id={uid} chat_id={cid} username={_username_of(update)}")
+    # Chatter in an addressed_only group is not a refusal: SKIP, so a DENIED line still means someone
+    # the bridge does not let in.
+    tag = "SKIP" if _authorize(update)[1] == "not-addressed" else "DENIED"
+    log("*", f"{tag} {kind} user_id={uid} chat_id={cid} username={_username_of(update)}")
 
 
 # ---- Inbound handlers ---------------------------------------------------
@@ -720,9 +760,9 @@ def _chats_view(bot_username: str) -> tuple[str, InlineKeyboardMarkup | None]:
     if not CHATS:
         return T("chats.none", bot=bot_username), None
     text = "\n".join([T("chats.head")]
-                     + [f"• {title} ({cid})" for cid, title in CHATS.items()])
+                     + [f"• {_chat_title(v)} ({cid})" + (" @" if _addressed_only(cid) else "") for cid, v in CHATS.items()])
     return text, InlineKeyboardMarkup(
-        [[InlineKeyboardButton(T("chats.drop", title=title), callback_data=f"chats:rm:{cid}")] for cid, title in CHATS.items()])
+        [[InlineKeyboardButton(T("chats.drop", title=_chat_title(v)), callback_data=f"chats:rm:{cid}")] for cid, v in CHATS.items()])
 
 
 async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -738,9 +778,11 @@ async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await m.reply_text(T("allow.by_name", bot=context.bot.username))
         return
     known = c.id in CHATS
-    CHATS[c.id] = c.title or str(c.id)
+    title = c.title or str(c.id)
+    # A second /allow refreshes the title and keeps addressed_only (set on disk).
+    CHATS[c.id] = {**CHATS[c.id], "title": title} if isinstance(CHATS.get(c.id), dict) else title
     _save(CHATS_FILE, CHATS)
-    log("*", f"ALLOW chat={c.id} title={CHATS[c.id]!r} by={_username_of(update)}")
+    log("*", f"ALLOW chat={c.id} title={title!r} by={_username_of(update)}")
     await m.reply_text(T("allow.already" if known else "allow.ok"))
 
 
@@ -764,7 +806,8 @@ async def _on_chats(update: Update) -> None:
         await q.answer(T("admins_only"), show_alert=True)
         return
     cid = int(CHATS_DATA.match(q.data).group(1))
-    title = CHATS.pop(cid, None)
+    v = CHATS.pop(cid, None)
+    title = None if v is None else _chat_title(v)
     if title is not None:
         _save(CHATS_FILE, CHATS)
         log("*", f"DISALLOW chat={cid} title={title!r} by={_username_of(update)}")

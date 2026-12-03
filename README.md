@@ -43,7 +43,7 @@ Single external dependency for the bridge: `python-telegram-bot`. `tg-send` and 
 |---|---|---|
 | `.env` | bot token and options (`.env.example`) | you |
 | `users.json` | `{"<user_id>": {"role": "admin\|publisher\|viewer", "name": "…"}}` | the first admin by hand; the rest the bridge |
-| `chats.json` | `{"<chat_id>": "<title>"}`, the groups it listens in | the bridge |
+| `chats.json` | `{"<chat_id>": "<title>"}`, the groups it listens in; `{"title": …, "addressed_only": true}` only lets through what names or answers the bot | the bridge (`addressed_only` by hand) |
 | `bot.stdout.log` | the event stream | the service |
 | `bot.log` | raw log: in, out, denied | the bridge |
 | `inbox/` | downloaded attachments | the bridge |
