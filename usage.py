@@ -13,8 +13,9 @@ from this side would rotate it under the live session.
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
 ~/.claude/usage.py) when that file exists, else a straight line from 0% to 100% over the week.
 
-Every fetch leaves a (time, weekly percent, reset) sample in the bridge's samples file, and the
-bridge fetches every SAMPLE_EVERY on its own, so the samples are there whether anyone asks or not.
+Every fetch leaves a (time, weekly percent, reset) sample in the bridge's samples file, the current
+week's, and the bridge fetches every SAMPLE_EVERY on its own, so the samples are there whether anyone
+asks or not.
 
 The verdict is the day's budget: what is left of the week at midnight (TELEGRAM_TZ), shared over the
 time left to the reset in proportion to today's share of it (a full day in mid-week, the hours from the
@@ -34,11 +35,14 @@ as tokens gone (the agent cannot answer), a partial one or maintenance as a risk
 shows in /status.
 
 `python3 usage.py <consumer dir>`: the same verdict for another program (a status page), as one JSON
-line {at, level, lines, week, today?}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3, lines =
-/usage's lines and the status page's, week = {pct, line} and today = {spent, budget} in percent of the week, the
-numbers behind those lines (today only with a sample near midnight). It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...) and the
-bridge's samples, which the bridge takes every SAMPLE_EVERY: no token read, no call to the usage
-endpoint, nothing written. So only the week is there, not the 5-hour window.
+line {at, level, lines, week, today?, chart}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3, lines =
+/usage's lines (the week's first) and the status page's, week = {pct, line} and today = {spent, budget} in percent
+of the week, the numbers behind those lines (today only with a sample near midnight), chart = {reset, hourly,
+line}, the week drawn: reset as an epoch, hourly[i] = the percent at the last sample of the week's hour i (null
+for an hour without one; the week starts at reset - 7 days), line = the budget line at the week's start and at
+the reset. It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...) and the bridge's samples, which the
+bridge takes every SAMPLE_EVERY: no token read, no call to the usage endpoint, nothing written. So only the week
+is there, not the 5-hour window.
 """
 from __future__ import annotations
 
@@ -122,12 +126,13 @@ class Usage:
         return data
 
     def _sample(self, data: dict, now: float) -> None:
-        """Keep this fetch's weekly percent, only for the current week and the last two windows."""
+        """Keep this fetch's weekly percent, for the current week: the pace and the midnight sample need the
+        last two days, a chart of the week (the CLI below) all of it."""
         week = [(pct, reset) for kind, pct, reset, _ in self.limits(data) if kind == "weekly_all" and reset]
         if not week:
             return
         pct, reset = week[0]
-        keep = [s for s in self.samples if abs(s[2] - reset) < 3600 and now - s[0] < 2 * PACE_WINDOW]
+        keep = [s for s in self.samples if abs(s[2] - reset) < 3600 and now - s[0] < WEEK]
         if keep and now - keep[-1][0] < SAMPLE_EVERY:
             self.samples = keep
             return
@@ -317,6 +322,12 @@ class Usage:
         return self.t("usage.span_days", d=d, h=h) if d else f"{h}h{m:02d}m" if h else f"{m}m"
 
 
+def _short(x: float) -> float | int:
+    """One decimal, none when it is 0: 45 rather than 45.0, in a JSON line read on a phone."""
+    r = round(x, 1)
+    return int(r) if r == int(r) else r
+
+
 def _epoch(iso) -> float | None:
     try:
         return datetime.fromisoformat(iso).timestamp()
@@ -370,6 +381,15 @@ def main(consumer: str) -> int:
            "week": {"pct": round(pct, 1), "line": round(u.ceiling(reset, now), 1)}}
     if today := u._today(pct, reset, now):
         out["today"] = {"spent": round(today[0], 1), "budget": round(today[1], 1)}
+    # the week drawn, one point an hour: a page's state stays small
+    start, hourly = reset - WEEK, []
+    for t, p, r in sorted(u.samples):
+        if abs(r - reset) < 3600 and start <= t < reset:
+            i = int((t - start) // 3600)
+            hourly += [None] * (i + 1 - len(hourly))
+            hourly[i] = _short(p)
+    out["chart"] = {"reset": int(reset), "hourly": hourly,
+                    "line": [_short(u.ceiling(reset, start)), _short(u.ceiling(reset, reset))]}
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
