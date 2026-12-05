@@ -32,16 +32,23 @@ the public status page (status.anthropic.com, no token) for the components the a
 (TELEGRAM_STATUS_COMPONENTS, comma-separated; default the API and Claude Code). A major outage counts
 as tokens gone (the agent cannot answer), a partial one or maintenance as a risk; a slowdown only
 shows in /status.
+
+`python3 usage.py <consumer dir>`: the same verdict for another program (a status page), as one JSON
+line {at, level, lines}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3, lines = /usage's
+lines and the status page's. It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...) and the
+bridge's samples, which the bridge takes every SAMPLE_EVERY: no token read, no call to the usage
+endpoint, nothing written. So only the week is there, not the 5-hour window.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, tzinfo
+from datetime import datetime, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
 import strings
@@ -331,3 +338,37 @@ def _load_ceiling(path: str):
         return mod.ceiling
     except Exception:
         return _linear
+
+
+def main(consumer: str) -> int:
+    env = dict(os.environ)
+    try:
+        with open(os.path.join(consumer, ".env")) as f:  # as the bridge reads it
+            for raw in f:
+                k, eq, v = raw.strip().partition("=")
+                if eq and not k.startswith("#"):
+                    env[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    u = Usage(env, os.path.join(consumer, "usage-samples.json"))
+    if not u.samples:
+        print("usage.py: no samples", file=sys.stderr)
+        return 1
+    at, pct, reset = u.samples[-1]
+    data = {"limits": [{"kind": "weekly_all", "percent": pct,
+                        "resets_at": datetime.fromtimestamp(reset, timezone.utc).isoformat()}]}
+    level, _ = u.status(data)
+    lines = u.report(data).split("\n")[1:]  # the first is the title
+    down = u.service()
+    if isinstance(down, list):
+        svc, line = u.service_status(down)
+        level = max(level, svc)
+        lines += [line] if line else []
+    print(json.dumps({"at": int(at), "level": level, "lines": lines}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: usage.py <consumer dir>")
+    sys.exit(main(sys.argv[1]))
