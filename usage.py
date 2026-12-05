@@ -34,8 +34,9 @@ as tokens gone (the agent cannot answer), a partial one or maintenance as a risk
 shows in /status.
 
 `python3 usage.py <consumer dir>`: the same verdict for another program (a status page), as one JSON
-line {at, level, lines}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3, lines = /usage's
-lines and the status page's. It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...) and the
+line {at, level, lines, week, today?}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3, lines =
+/usage's lines and the status page's, week = {pct, line} and today = {spent, budget} in percent of the week, the
+numbers behind those lines (today only with a sample near midnight). It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...) and the
 bridge's samples, which the bridge takes every SAMPLE_EVERY: no token read, no call to the usage
 endpoint, nothing written. So only the week is there, not the 5-hour window.
 """
@@ -355,16 +356,21 @@ def main(consumer: str) -> int:
         print("usage.py: no samples", file=sys.stderr)
         return 1
     at, pct, reset = u.samples[-1]
+    now = time.time()
     data = {"limits": [{"kind": "weekly_all", "percent": pct,
                         "resets_at": datetime.fromtimestamp(reset, timezone.utc).isoformat()}]}
-    level, _ = u.status(data)
-    lines = u.report(data).split("\n")[1:]  # the first is the title
+    level, _ = u.status(data, now)
+    lines = u.report(data, now).split("\n")[1:]  # the first is the title
     down = u.service()
     if isinstance(down, list):
         svc, line = u.service_status(down)
         level = max(level, svc)
         lines += [line] if line else []
-    print(json.dumps({"at": int(at), "level": level, "lines": lines}, ensure_ascii=False))
+    out = {"at": int(at), "level": level, "lines": lines,
+           "week": {"pct": round(pct, 1), "line": round(u.ceiling(reset, now), 1)}}
+    if today := u._today(pct, reset, now):
+        out["today"] = {"spent": round(today[0], 1), "budget": round(today[1], 1)}
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 

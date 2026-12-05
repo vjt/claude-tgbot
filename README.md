@@ -122,7 +122,7 @@ The budget line is `ceiling(reset_ts, now_ts)` from the Python file `TELEGRAM_BU
 
 Anthropic's own status counts too: the report on, the bridge also reads the public status page (`status.anthropic.com/api/v2/summary.json`, no token, at most every 2 minutes) for the components the agent needs, `TELEGRAM_STATUS_COMPONENTS` (comma-separated names as the page shows them; default `Claude API (api.anthropic.com),Claude Code`). A major outage warns like tokens gone (on every request), a partial outage or maintenance like a risk; a slowdown only shows in `/status`, which lists every one of those components that is not operational.
 
-The same verdict for another program, a status page for instance: `python3 usage.py <consumer dir>` prints one JSON line, `{"at": <newest sample, epoch>, "level": 0-3 (ok, at risk, over, gone), "lines": [<the /usage lines>, <the status page's>]}`. It reads the consumer's `.env` and the bridge's samples only: no token, no call to the usage endpoint, nothing written, so it has the week and not the 5 h session.
+The same verdict for another program, a status page for instance: `python3 usage.py <consumer dir>` prints one JSON line, `{"at": <newest sample, epoch>, "level": 0-3 (ok, at risk, over, gone), "lines": [<the /usage lines>, <the status page's>], "week": {"pct", "line"}, "today": {"spent", "budget"}}`, the last two the numbers behind the lines in percent of the week (`today` only with a sample near midnight). It reads the consumer's `.env` and the bridge's samples only: no token, no call to the usage endpoint, nothing written, so it has the week and not the 5 h session.
 
 ## Agent contract
 
