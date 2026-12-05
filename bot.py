@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -147,7 +148,7 @@ except ValueError:
     CTX_WINDOW = 0
 # Where the agent's claude runs, for /stop to find its tmux pane (default: the consumer dir).
 AGENT_DIR = Path(os.path.expanduser(ENV.get("TELEGRAM_AGENT_DIR") or str(CONSUMER_DIR))).resolve()
-# Claude Code's transcripts of that dir, for the model /model shows and the context /status shows:
+# Claude Code's transcripts of that dir, for the model /model shows, the context and the subagents /status shows:
 # every non-alphanumeric character of the path becomes "-" (bin/encode-project-dir.sh).
 TRANSCRIPTS = (Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")) / "projects"
                / re.sub(r"[^A-Za-z0-9]", "-", str(AGENT_DIR)))
@@ -655,6 +656,89 @@ def _ctx_text() -> str:
              window=f"{window // 1_000_000}M" if window % 1_000_000 == 0 else f"{window // 1000}k")
 
 
+# Claude Code keeps each subagent run under the session that started it, <session>/subagents/: the
+# transcript agent-<id>.jsonl and agent-<id>.meta.json, "finished" once it ends. Later sessions get a copy
+# of the meta but not of the transcript, so a meta is read only next to its transcript.
+SUB_LIVE = 15 * 60  # a killed session never marks its subagents finished: a quiet transcript is not running
+SUB_DONE = 10 * 60  # how long /status still lists a finished one
+FAMILIES = ("fable", "opus", "sonnet", "haiku")
+
+
+def _span(secs: float) -> str:
+    s = max(0, int(secs))
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def _subagent_run(path: Path) -> tuple[float | None, str, str]:
+    """When a subagent's run started (its first record), the model of its last reply and the last tool
+    it called; the tail only, transcripts reach MBs."""
+    started, model, tool = None, "", ""
+    try:
+        with open(path, "rb") as f:
+            try:
+                started = datetime.fromisoformat(json.loads(f.readline())["timestamp"]).timestamp()
+            except (ValueError, KeyError, TypeError):
+                pass
+            f.seek(max(0, path.stat().st_size - 512 * 1024))
+            tail = f.read()
+    except OSError:
+        return started, model, tool
+    for raw in reversed(tail.splitlines()):
+        if b'"assistant"' not in raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        msg = rec.get("message") or {}
+        if rec.get("type") != "assistant" or msg.get("model") in (None, "<synthetic>"):
+            continue
+        model = model or msg["model"]
+        content = msg.get("content") if isinstance(msg.get("content"), list) else []
+        tool = next((c.get("name") or "" for c in reversed(content)
+                     if isinstance(c, dict) and c.get("type") == "tool_use"), "")
+        if tool:
+            break
+    return started, model, tool
+
+
+def _subagents_text(admin: bool) -> list[str]:
+    """The agent's subagents, from every session of its dir (a background one outlives a /clear). Admins
+    get a line per running one and per one finished in the last SUB_DONE; the description and the tools
+    can name anything it works on, so the others get only how many run."""
+    now = time.time()
+    newest: dict[str, tuple[float, Path]] = {}
+    for path in TRANSCRIPTS.glob("*/subagents/agent-*.jsonl"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime < SUB_LIVE and mtime > newest.get(path.name, (0.0,))[0]:
+            newest[path.name] = (mtime, path)
+    running, done = [], []
+    for mtime, path in sorted(newest.values(), reverse=True):
+        try:
+            meta = json.loads(path.with_suffix(".meta.json").read_text())
+        except (OSError, ValueError):
+            continue
+        what = " ".join(str(meta.get("description") or meta.get("agentType") or "?").split())
+        if not meta.get("finished"):
+            running.append((mtime, path, meta, what))
+        elif now - mtime < SUB_DONE:
+            done.append(T("status.sub_done", what=what, ago=_span(now - mtime)))
+    if not admin:
+        n = len(running)
+        return [T("status.subs_one" if n == 1 else "status.subs_many", n=n)] if n else []
+    lines = []
+    for mtime, path, meta, what in running:
+        started, model, tool = _subagent_run(path)
+        model = model or str(meta.get("model") or "?")
+        model = next((f for f in FAMILIES if f in model.lower()), model)
+        lines.append(T("status.sub", what=what, model=model, took=_span(now - started) if started else "?")
+                     + (T("status.sub_last", tool=tool, ago=_span(now - mtime)) if tool else ""))
+    return lines + done
+
+
 def _model_view() -> tuple[str, InlineKeyboardMarkup]:
     text = T("model.head", current=_current_model() or T("model.current_unknown"))
     rows = [MODELS[i:i + 3] for i in range(0, len(MODELS), 3)]
@@ -709,8 +793,8 @@ async def _on_model(update: Update) -> None:
 
 
 def _status_text(admin: bool) -> str:
-    """Working or idle, for how long, how many messages wait. The spinner's text (the agent's current
-    task, which can name anything it works on) only to admins."""
+    """Working or idle, for how long, its subagents, how many messages wait. The spinner's text (the
+    agent's current task, which can name anything it works on) and the subagents' only to admins."""
     pane, screen = _agent_screen()
     if not pane:
         return T("status.no_agent")
@@ -722,6 +806,7 @@ def _status_text(admin: bool) -> str:
         text = T("status.idle")
     ctx = _ctx_text()
     text += "\n" + ctx if ctx else ""
+    text += "".join("\n" + line for line in _subagents_text(admin))
     try:
         seen = set(json.loads(REACTED_FILE.read_text())["ids"])
     except (OSError, ValueError, KeyError, TypeError):
