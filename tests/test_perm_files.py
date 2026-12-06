@@ -112,6 +112,20 @@ d = out["hookSpecificOutput"]["decision"]
 check("a bad via and bad rules are ignored: the hook's own rule", d["updatedPermissions"][0]["rules"] == [{"toolName": "Bash", "ruleContent": "git log *"}]
       and json.loads((perm / f"{pid}.done").read_text())["where"] == "telegram", d)
 
+# ---- «always» for a Write stores Edit(//path): Claude Code checks a file write against Edit rules only, a Write(…)
+# rule is never consulted (measured 2026-12-06, 2.1.337: with Write(//dir/**) stored the next Write under it asked
+# again, with Edit(//dir/**) it went through); its own validator warns «Write(…)… use Edit(…)»
+wf = str(tmp / "out" / "new.txt")
+out, seen, pid = run("permission.py", [str(consumer)], {"tool_name": "Write", "tool_input": {"file_path": wf, "content": "x"}, "cwd": str(proj)},
+                     {"choice": "a", "by": "alice", "chat": 111})
+check("Write: the DM and the pending file show Edit(//path)", seen and seen["rules"] == [f"Edit(/{wf})"], seen and seen["rules"])
+d = out and out["hookSpecificOutput"]["decision"]
+check("Write «always»: Edit(//path) stored, not Write", d and d["updatedPermissions"][0]["rules"] == [{"toolName": "Edit", "ruleContent": "/" + wf}], out)
+out, seen, pid = run("permission.py", [str(consumer)], {"tool_name": "Read", "tool_input": {"file_path": wf}, "cwd": str(proj)},
+                     {"choice": "a", "by": "alice", "chat": 111})
+check("Read «always»: Read(//path), as before", out["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["rules"]
+      == [{"toolName": "Read", "ruleContent": "/" + wf}], out)
+
 # ---- gate-permission.py: «always» from elsewhere, the edited rule stored in settings.local.json
 out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash", "tool_input": {"command": "make test"}, "cwd": str(proj)},
                      {"choice": "a", "by": "alice", "chat": 0, "via": "pavarotti", "rules": ["Bash(make *)"]})

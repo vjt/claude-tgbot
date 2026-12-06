@@ -6,7 +6,7 @@ agent's bot with the request and buttons: ✅ yes (this once), ✅ always (also 
 message, in .claude/settings.local.json), ❌ no (labels in strings.py, TELEGRAM_LANG). The rule is narrower than the one Claude Code suggests (a
 prefix, `git push:*`): built like gate-permission.py's hints, program and subcommand for a harmless
 command (`git log *`), the exact command where a `*` is a blank cheque (rm, curl, ssh, sed, systemctl…),
-the exact file, the exact domain. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
+the exact file (Edit for a Write: the rule Claude Code checks writes against), the exact domain. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
 this hook waits for it and answers Claude Code, so the agent goes on with nobody at its pane.
 The dialog stays in the pane meanwhile (Claude Code runs the hook alongside it, measured 2026-11-27), and
 whichever answers first decides. Claude Code does not stop the hook when the pane answers, so the hook
@@ -191,7 +191,10 @@ def always(hook: dict) -> list[dict]:
         host = urlparse(inp["url"]).hostname
         return [{"toolName": "WebFetch", "ruleContent": f"domain:{host}"}] if host else []
     if tool in ("Read", "Edit", "Write", "NotebookEdit") and inp.get("file_path", "").startswith("/"):
-        return [{"toolName": tool, "ruleContent": "/" + inp["file_path"]}]  # //abs: a single / is relative to the settings file
+        # //abs: a single / is relative to the settings file. A write is checked against Edit rules only: Write(…) is
+        # never consulted (measured on 2.1.337: Write(//dir/**) stored, the next Write under it asked again; Edit(//dir/**),
+        # it went through), so the rule that lets the write through is Edit(…)
+        return [{"toolName": "Read" if tool == "Read" else "Edit", "ruleContent": "/" + inp["file_path"]}]
     if tool == "Skill" and inp.get("skill"):
         return [{"toolName": "Skill", "ruleContent": inp["skill"]}]
     return [r for s in hook.get("permission_suggestions") or [] if s.get("type") == "addRules"
