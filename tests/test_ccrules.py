@@ -168,6 +168,19 @@ GRAMMAR = [
     ["Bash(a\\(b))", "allow", "error"]]
 wrong = [(r, k, w) for r, k, w in GRAMMAR if (ccrules.rule_error(r, k) is not None) != (w == "error")]
 check(f"grammar: {len(GRAMMAR)} rules, Claude Code's verdicts", not wrong, wrong)
+verdict = lambda c: "error" if c["error"] else "warning" if c["warning"] else "ok"  # noqa: E731
+wrong = [(r, k, w, ccrules.check(r, k)) for r, k, w in GRAMMAR if verdict(ccrules.check(r, k)) != w]
+check(f"check(): the {len(GRAMMAR)} rules' error, warning or nothing, as Claude Code's validator", not wrong, wrong)
+check("check(): codes and arguments", ccrules.check("Bash(git * status)", "allow")["args"] == {"cmd": "git"}
+      and ccrules.check("Write(src/**)", "allow")["warning"] == "file_rule_unread" and ccrules.check("bash(ls)", "allow")["error"] == "lowercase_tool"
+      and ccrules.check("Bash(git * status)", "deny")["warning"] is None)
+check("show(): tool and pattern as written", ccrules.show("Bash(a\\(b)") == {"tool": "Bash", "pattern": "a\\(b"}
+      and ccrules.show("mcp__s__t") == {"tool": "mcp", "pattern": "s__t"} and ccrules.show("Read") == {"tool": "Read", "pattern": ""})
+for e, p, want in (("Bash(git push origin *)", "Bash(git push *)", True), ("Bash(git *)", "Bash(git push *)", None),
+                   ("Bash(git push*)", "Bash(git push *)", None), ("Edit(//a/b/**)", "Edit(//a/**)", True), ("Edit(//ab/**)", "Edit(//a/**)", None),
+                   ("Edit(//**)", "Edit(//a/**)", None), ("Read(//a/x)", "Edit(//a/**)", None), ("Edit(//a/x)", "Edit", True),
+                   ("Edit(/a/**)", "Edit(/a/**)", True), ("Edit(/a/b)", "Edit(/a/**)", None)):
+    check(f"within({e}, {p}): {want}", ccrules.within(e, p) is want, ccrules.within(e, p))
 check("parse: escapes undone, Bash(*) the whole tool", ccrules.parse("Bash(a\\(b)") == ("Bash", "a(b") and ccrules.parse("Bash(*)") == ("Bash", None)
       and ccrules.parse("Read") == ("Read", None) and ccrules.parse("bash(ls)") is None)
 

@@ -57,15 +57,15 @@ def parse(rule):
     return p[1], p[2].replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\")
 
 
-def rule_error(rule, kind):
-    """Why Claude Code would skip this rule of list `kind` (allow, ask, deny), or None."""
+def _error(rule, kind):
+    """(code, message) of why Claude Code would skip this rule of list `kind` (allow, ask, deny), or None."""
     if not isinstance(rule, str) or not rule.strip():
-        return "empty rule"
+        return "empty", "empty rule"
     p = _parse(rule)
     if p[0] == "malformed":
-        return 'malformed: Tool or Tool(content), ending at its closing ")"'
+        return "malformed", 'malformed: Tool or Tool(content), ending at its closing ")"'
     if p[0] == "call" and p[2] == "":
-        return "empty parentheses" if p[1] else "empty parentheses with no tool name"
+        return ("empty_parens", "empty parentheses") if p[1] else ("empty_parens_no_tool", "empty parentheses with no tool name")
     if p[0] != "call" or not p[1]:
         tool, content = rule, None
     elif p[2] == "*":
@@ -78,31 +78,121 @@ def rule_error(rule, kind):
         mcp = (tool[5:] or None) if n == -1 else None if n == 5 else tool[5:n]
     if mcp:
         if p[0] == "call":
-            return "MCP rules take no pattern in parentheses: mcp__server, mcp__server__tool or mcp__server__*"
+            return "mcp_pattern", "MCP rules take no pattern in parentheses: mcp__server, mcp__server__tool or mcp__server__*"
         if kind == "allow" and "*" in tool and "*" in mcp:
-            return "a wildcard in the server name is not allowed in allow rules"
+            return "mcp_server_wildcard", "a wildcard in the server name is not allowed in allow rules"
         return None
     if not tool:
-        return "empty tool name"
+        return "empty_tool", "empty tool name"
     if kind == "allow" and "*" in tool:
-        return "a wildcard in the tool name is not allowed in allow rules (only after mcp__<server>__)"
+        return "tool_wildcard", "a wildcard in the tool name is not allowed in allow rules (only after mcp__<server>__)"
     if "_" not in tool and tool[0] != tool[0].upper():
-        return "tool names start with an uppercase letter"
+        return "lowercase_tool", "tool names start with an uppercase letter"
     if p[0] == "call" and re.search(r"(?:^|[^\\])\\[()]", p[2]) and _count(p[2], "(") != _count(p[2], ")"):
-        return 'ambiguous "\\(" or "\\)" beside an unescaped parenthesis'
+        return "ambiguous_escape", 'ambiguous "\\(" or "\\)" beside an unescaped parenthesis'
     if content is not None:
         if tool == "WebSearch" and ("*" in content or "?" in content):
-            return "WebSearch takes no wildcards"
+            return "websearch_wildcard", "WebSearch takes no wildcards"
         if tool == "WebFetch":
             if "://" in content or content.startswith("http"):
-                return "WebFetch takes domain:<host>, not a URL"
+                return "webfetch_url", "WebFetch takes domain:<host>, not a URL"
             if not content.startswith("domain:"):
-                return 'WebFetch takes "domain:<host>"'
+                return "webfetch_domain", 'WebFetch takes "domain:<host>"'
         if tool == "Bash" and content == ":*":
-            return "empty prefix before :*"
+            return "bash_empty_prefix", "empty prefix before :*"
         if tool in FILE_TOOLS and ":*" in content:
-            return '":*" is only for Bash prefixes: use * and ** for paths'
+            return "path_prefix", '":*" is only for Bash prefixes: use * and ** for paths'
     return None
+
+
+def rule_error(rule, kind):
+    """Why Claude Code would skip this rule of list `kind` (allow, ask, deny), or None."""
+    e = _error(rule, kind)
+    return e[1] if e else None
+
+
+# Claude Code's validator also warns of rules that match more, or less, than they seem (read in 2.1.333, as its warnings)
+def _star_in(s):
+    return any(c == "*" and not _escaped(s, i) for i, c in enumerate(s))
+
+
+def _shell_op(t):
+    return re.match(r"^(?:[|&;<>]|\d+[<>])", t) is not None
+
+
+def _star_before(e):
+    """A Bash allow rule whose * comes before the rest of the command: the command it then approves any option for."""
+    if e.endswith(":*"):
+        return None
+    n = e.split()
+    if len(n) < 3 or _star_in(n[0]):
+        return None
+    seen = False
+    for w in n[1:]:
+        if _shell_op(w):
+            return None
+        if _star_in(w):
+            seen = True
+        elif not w.startswith("-"):
+            return n[0] if seen else None
+    return None
+
+
+def _star_in_var(e):
+    """A Bash allow rule with a * in a variable's value (VAR=a* cmd): the command it may then approve later in the line."""
+    if e.endswith(":*"):
+        return None
+    n = e.split()
+    r = next((i for i, w in enumerate(n) if not re.match(r"^[A-Za-z_]\w*\+?=", w)), -1)
+    if r == -1 or _shell_op(n[r]) or not any(_star_in(w) for w in n[:r]):
+        return None
+    m = re.match(r"^[^*]+", n[r])
+    return m.group(0) if m else None
+
+
+def _warning(rule, kind):
+    """(code, message, args) of what Claude Code's validator warns of a valid rule, or None."""
+    p = parse(rule)
+    if not p or p[1] is None:
+        return None
+    tool, content = p
+    if tool == "Bash":
+        if kind == "allow":
+            v = _star_in_var(content)
+            if v is not None:
+                return "bash_star_in_var", f"a * in a variable's value spans spaces too: it may approve another command with {v} later on", {"cmd": v}
+            b = _star_before(content)
+            if b is not None:
+                return ("bash_star_before", "a * before the rest of the command approves any option there"
+                        + (" (for git, -c and --exec-path run commands)" if b == "git" else ""), {"cmd": b})
+        m = re.match(r"^(.+):\*$", content)
+        if m and _star_in(m.group(1).rstrip()):
+            return "bash_star_and_prefix", "a * with the final :* is read literally: it almost certainly never matches", {}
+        if not m and ":*" in content:
+            return "bash_prefix_not_last", ":* not at the end works as a * (the : is literal)", {}
+    as_ = "Edit" if tool in ("Write", "NotebookEdit", "MultiEdit") else "Read" if tool == "Glob" else None
+    if as_ and ":*" not in content:
+        return "file_rule_unread", f"{tool}(…) does not count in file checks: {as_}(…) does", {"tool": tool, "as": as_}
+    return None
+
+
+def check(rule, kind):
+    """What Claude Code says of a rule of list `kind`: {error, warning (codes, None), message, args}."""
+    e = _error(rule, kind)
+    if e:
+        return {"error": e[0], "warning": None, "message": e[1], "args": {}}
+    w = _warning(rule, kind)
+    return {"error": None, "warning": w[0] if w else None, "message": w[1] if w else None, "args": w[2] if w else {}}
+
+
+def show(rule):
+    """A rule as a page shows it: {tool, pattern} (an mcp__ rule as tool mcp and the rest, the pattern as written)."""
+    p = _parse(rule) if isinstance(rule, str) else ("malformed",)
+    if p[0] == "call" and p[1]:
+        return {"tool": p[1], "pattern": p[2]}
+    if isinstance(rule, str) and rule.startswith("mcp__"):
+        return {"tool": "mcp", "pattern": rule[5:]}
+    return {"tool": rule if isinstance(rule, str) else "", "pattern": ""}
 
 
 # ---- matching
@@ -289,6 +379,28 @@ def allows(rules, tool, inp, ctx):
 def stops(rules, tool, inp, ctx):
     """Whether a deny or ask rule may apply (to the path, or to where it leads)."""
     return any(match(r, tool, call, ctx) is not False for call in _calls(tool, inp) for r in rules)
+
+
+def within(edited, proposed):
+    """Whether the rule `edited` allows nothing more than `proposed` (a permission request's «always», edited): True, or
+    None when that cannot be shown (the page then says it is broader). The edited rule's text is read as a call of the
+    proposed one: a Bash pattern as a command, an //absolute pattern as a path."""
+    if edited == proposed:
+        return True
+    e, p = parse(edited), parse(proposed)
+    if not e or not p or e[0] != p[0]:
+        return None
+    if p[1] is None:
+        return True  # the proposed rule is the whole tool
+    if e[1] is None:
+        return None
+    tool, ec, pc = e[0], e[1], p[1]
+    if tool == "Bash":
+        return True if _bash_covers(pc, ec) is True else None
+    if tool in ("Read", "Edit") and ec.startswith("//") and pc.startswith("//"):
+        root = {"cwd": "/", "project": "/", "home": "/"}
+        return True if path_covers(pc, "/" + ec[2:].rstrip("/"), root) is True else None
+    return None
 
 
 def file_rule(tool, path):
