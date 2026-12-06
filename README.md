@@ -48,7 +48,7 @@ Single external dependency for the bridge: `python-telegram-bot`. `tg-send` and 
 | `bot.log` | raw log: in, out, denied | the bridge |
 | `inbox/` | downloaded attachments | the bridge |
 | `outbox/` | what the agent sends with `tg-send`: message bodies, files | the agent |
-| `perm/` | pending permission requests and their answers | hooks + bridge |
+| `perm/` | pending permission requests, their answers and outcomes (`<id>.json`, `.answer`, `.done`) | hooks + bridge |
 | `busy.json`, `reacted.json` | "typing…" chats, messages that got 👀 | `turn.py` |
 | `.claude/hooks/*.py` | links into the plugin's `hooks/` | installer |
 | `.claude/watchd.json` | the `tg` watch | installer |
@@ -202,6 +202,8 @@ On `UserPromptSubmit` and `Stop`, with the consumer dir as argument. When a prom
 ### Permission dialogs on Telegram: `hooks/permission.py`
 
 A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the bot with the request and buttons ✅ yes (this once), ✅ always (also store a rule, shown in the DM, in `.claude/settings.local.json`) and ❌ no. The bridge takes the tap (only an admin's counts), writes it to `perm/<id>.answer` and marks the message with who decided what; the hook answers Claude Code, and the agent goes on with nobody at its pane. The dialog stays in the pane meanwhile and whichever answers first decides: Claude Code does not stop the hook when the pane answers, so the hook watches the pane and the DM says "decided in the pane". No tap within `TELEGRAM_PERM_WAIT` seconds, no admin, or no DM sent: the pane decides. The hook's `timeout` must outlast the wait (the template says 600).
+
+Another program running as the same user can answer too, through the same files (`permission.py`'s docstring has the format): the pending `<id>.json` carries what the DM shows and the rules «always» would store, its answer may name where it was given (the DMs then say so) and carry the «always» rules edited there, and `<id>.done` says how each request ended.
 
 The stored rule is narrower than Claude Code's own suggestion: built with `gate-permission.py`'s hints (below), one per simple command of a compound one; the exact file for Read/Edit/Write (as `//abs/path`: one slash is relative to the settings file), the exact domain for WebFetch, the skill for Skill; other tools (MCP…) get Claude Code's suggestion. Behind the gate below, this hook rarely fires: the gate asks first.
 

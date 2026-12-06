@@ -411,13 +411,15 @@ def main():
         return
 
     rules = hints(tool, tool_input, missing, data.get("cwd"))
-    choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="perm.note_denied")
+    got = {}
+    choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="perm.note_denied", answer=got)
+    where = got.get("via") or "Telegram"
     if choice in ("y", "a"):
         if choice == "a":
-            store(rules)
-        decision, reason = "allow", f"{by} said yes on Telegram" + (", rule stored" if choice == "a" else "")
+            store(got.get("rules") or rules)  # the rules edited where it was answered, if they were
+        decision, reason = "allow", f"{by} said yes on {where}" + (", rule stored" if choice == "a" else "")
     elif choice == "n":
-        decision, reason = "deny", f"{by} said no on Telegram"
+        decision, reason = "deny", f"{by} said no on {where}"
     elif by == "timeout":
         decision = "deny"
         reason = f"{tool} not in allow list and nobody answered on Telegram in time: do not retry on your own, ask"

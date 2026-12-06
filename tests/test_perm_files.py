@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""The permission hooks' files in <consumer>/perm/, with a stub tg-send (nothing reaches Telegram): the pending file
+grows what another answerer needs once the DMs are out, an answer from elsewhere (`via`, edited `rules`) is honoured
+and shown in the DMs, a bridge-style answer works as before, <id>.done records how each request ended.
+usage: python3 tests/test_perm_files.py   (stdlib only; copies hooks/ and strings.py next to a fake bin/tg-send)"""
+import json, os, shutil, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+ok = fail = 0
+
+
+def check(name, cond, extra=""):
+    global ok, fail
+    ok += bool(cond)
+    fail += not cond
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{'' if cond else '  ' + str(extra)}", flush=True)
+
+
+tmp = Path(tempfile.mkdtemp(prefix="tgbot-perm-"))
+root = tmp / "bridge"
+(root / "hooks").mkdir(parents=True)
+(root / "bin").mkdir()
+for f in ("permission.py", "gate-permission.py"):
+    shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
+shutil.copy(REPO / "strings.py", root / "strings.py")
+sends = tmp / "sends.log"
+stub = root / "bin" / "tg-send"
+stub.write_text(f"""#!{sys.executable}
+import sys, json
+args = sys.argv[1:]
+open({str(sends)!r}, "a").write(json.dumps({{"args": args, "text": sys.stdin.read()}}) + "\\n")
+print(("edited" if "--edit" in args else "sent") + " id=7")
+""")
+stub.chmod(0o755)
+consumer = tmp / "consumer"
+proj = tmp / "proj"
+(consumer).mkdir()
+(proj / ".claude").mkdir(parents=True)
+(consumer / ".env").write_text("TELEGRAM_PERM_WAIT=20\nTELEGRAM_LANG=en\n")
+(consumer / "users.json").write_text(json.dumps({"111": {"role": "admin", "name": "alice"}, "222": {"role": "publisher", "name": "bob"}}))
+(proj / ".claude" / "settings.json").write_text('{"permissions": {"allow": []}}\n')
+perm = consumer / "perm"
+env = dict(os.environ, CLAUDE_PROJECT_DIR=str(proj))
+
+
+def run(hook_file, arg, hook, answer=None, wait_pending=True):
+    """Runs a hook with `hook` on stdin; once its pending file shows `until`, writes `answer` (if any). Returns
+    (stdout JSON or None, the pending seen, the id)."""
+    p = subprocess.Popen([sys.executable, str(root / "hooks" / hook_file), *arg], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env, text=True)
+    p.stdin.write(json.dumps(hook))
+    p.stdin.close()
+    seen, pid = None, None
+    end = time.time() + 10
+    while wait_pending and time.time() < end:
+        for f in perm.glob("*.json") if perm.exists() else []:
+            try:
+                d = json.loads(f.read_text())
+            except ValueError:
+                continue
+            if "until" in d:
+                seen, pid = d, f.stem
+        if seen:
+            break
+        time.sleep(0.05)
+    if answer is not None and pid:
+        t = perm / f"{pid}.x"
+        t.write_text(json.dumps(answer))
+        t.rename(perm / f"{pid}.answer")
+    out = p.stdout.read()
+    p.wait(30)
+    return (json.loads(out) if out.strip() else None), seen, pid
+
+
+def sent_texts():
+    return [json.loads(l) for l in sends.read_text().splitlines()] if sends.exists() else []
+
+
+# ---- permission.py: an answer from elsewhere, «always» with an edited rule
+hook = {"tool_name": "Bash", "tool_input": {"command": "git log --oneline -3", "description": "recent commits"}, "cwd": str(proj)}
+out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "a", "by": "alice", "chat": 0, "via": "pavarotti",
+                                                               "rules": ["Bash(git log --oneline *)"]})
+check("pending, once the DMs are out: tool, at, agent, what, desc, rules, kind, until",
+      seen and seen["tool"] == "Bash" and seen["what"] == "git log --oneline -3" and seen["desc"] == "recent commits"
+      and seen["rules"] == ["Bash(git log *)"] and seen["kind"] == "dialog" and seen["agent"] == "proj"
+      and isinstance(seen["until"], int) and seen["until"] > time.time(), seen)
+check("only the admin was sent the DM", [s["args"][s["args"].index("--chat") + 1] for s in sent_texts() if "--edit" not in s["args"]] == ["111"])
+d = out and out["hookSpecificOutput"]["decision"]
+check("allowed, with the edited rule stored (not the hook's own)", d and d["behavior"] == "allow"
+      and d["updatedPermissions"][0]["rules"] == [{"toolName": "Bash", "ruleContent": "git log --oneline *"}], out)
+edits = [s["text"] for s in sent_texts() if "--edit" in s["args"]]
+check("the DM says who, where, and the rule stored", edits and edits[-1].endswith("→ ✅ always (alice, on pavarotti) · always = Bash(git log --oneline *)"),
+      edits[-1:] if edits else None)
+done = json.loads((perm / f"{pid}.done").read_text())
+check("<id>.done: always, alice, pavarotti, the rule", done["choice"] == "a" and done["by"] == "alice" and done["where"] == "pavarotti"
+      and done["rules"] == ["Bash(git log --oneline *)"], done)
+check("pending and answer gone", not (perm / f"{pid}.json").exists() and not (perm / f"{pid}.answer").exists())
+
+# ---- a bridge-style answer, as before: no via, no rules
+sends.unlink()
+out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "n", "by": "alice", "chat": 111})
+d = out and out["hookSpecificOutput"]["decision"]
+check("a bridge answer: denied, «said no on Telegram»", d and d["behavior"] == "deny" and d["message"] == "alice said no on Telegram", out)
+check("the tapped copy is the bridge's: no edit", not [s for s in sent_texts() if "--edit" in s["args"]])
+done = json.loads((perm / f"{pid}.done").read_text())
+check("<id>.done: no, telegram", done["choice"] == "n" and done["where"] == "telegram" and done["rules"] is None, done)
+out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "n", "by": "alice", "chat": 0, "via": "pavarotti"})
+check("no from elsewhere: «said no on pavarotti»", out["hookSpecificOutput"]["decision"]["message"] == "alice said no on pavarotti", out)
+out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "a", "by": "alice", "chat": 0, "via": "x\ny", "rules": "Bash"})
+d = out["hookSpecificOutput"]["decision"]
+check("a bad via and bad rules are ignored: the hook's own rule", d["updatedPermissions"][0]["rules"] == [{"toolName": "Bash", "ruleContent": "git log *"}]
+      and json.loads((perm / f"{pid}.done").read_text())["where"] == "telegram", d)
+
+# ---- gate-permission.py: «always» from elsewhere, the edited rule stored in settings.local.json
+out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash", "tool_input": {"command": "make test"}, "cwd": str(proj)},
+                     {"choice": "a", "by": "alice", "chat": 0, "via": "pavarotti", "rules": ["Bash(make *)"]})
+h = out and out["hookSpecificOutput"]
+check("gate: pending kind gate, its hint as the rule", seen and seen["kind"] == "gate" and seen["rules"] == ["Bash(make test)"], seen)
+check("gate: allowed, «said yes on pavarotti, rule stored»", h and h["permissionDecision"] == "allow"
+      and h["permissionDecisionReason"] == "alice said yes on pavarotti, rule stored", h)
+local = json.loads((proj / ".claude" / "settings.local.json").read_text())
+check("gate: the edited rule in settings.local.json, not its hint", local["permissions"]["allow"] == ["Bash(make *)"], local)
+out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash", "tool_input": {"command": "cargo build"}, "cwd": str(proj)},
+                     {"choice": "y", "by": "alice", "chat": 111})
+check("gate: a bridge yes, as before", out["hookSpecificOutput"]["permissionDecisionReason"] == "alice said yes on Telegram", out)
+
+# ---- nobody answers: <id>.done timeout; no admin: no pending left, nothing recorded
+(consumer / ".env").write_text("TELEGRAM_PERM_WAIT=1\nTELEGRAM_LANG=en\n")
+out, seen, pid = run("permission.py", [str(consumer)], hook)
+check("no answer: the pane decides, <id>.done timeout", out is None and json.loads((perm / f"{pid}.done").read_text())["where"] == "timeout")
+(consumer / "users.json").write_text(json.dumps({"222": {"role": "publisher", "name": "bob"}}))
+before = set(perm.iterdir())
+out, seen, pid = run("permission.py", [str(consumer)], hook, wait_pending=False)
+check("no admin: nothing pending, nothing recorded", out is None and set(perm.iterdir()) == before)
+
+# ---- old outcomes go
+old = perm / "0123456789abcdef.done"
+old.write_text("{}")
+os.utime(old, (time.time() - 7200, time.time() - 7200))
+(consumer / "users.json").write_text(json.dumps({"111": {"role": "admin", "name": "alice"}}))
+run("permission.py", [str(consumer)], hook, {"choice": "y", "by": "alice", "chat": 111})
+check("an outcome older than an hour is swept at the next request", not old.exists())
+check("no temporary file left in perm/", not [p for p in perm.iterdir() if p.name.startswith(".")], list(perm.iterdir()))
+
+print(f"{ok}/{ok + fail}")
+if not fail:
+    shutil.rmtree(tmp)
+else:
+    print("kept", tmp)
+sys.exit(1 if fail else 0)

@@ -93,6 +93,8 @@ EN = {
     "perm.note_pane": "decide in the pane",
     "perm.note_denied": "denied, ask again",
     "perm.said_no": "{by} said no on Telegram",
+    "perm.said_no_via": "{by} said no on {via}",
+    "perm.by_via": "{by}, on {via}",
     # the commands Telegram lists (setMyCommands)
     "cmd.stop": "stop the agent's turn",
     "cmd.clear": "clear the agent's context (admin)",
@@ -198,6 +200,8 @@ IT = {
     "perm.note_pane": "si decide nel pane",
     "perm.note_denied": "negato, va richiesto",
     "perm.said_no": "{by} ha detto no su Telegram",
+    "perm.said_no_via": "{by} ha detto no su {via}",
+    "perm.by_via": "{by}, su {via}",
     "cmd.stop": "ferma il turno dell'agente",
     "cmd.clear": "pulisci il contesto dell'agente (admin)",
     "cmd.model": "il modello dell'agente, cambialo (admin)",
