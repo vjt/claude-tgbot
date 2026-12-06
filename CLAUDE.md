@@ -11,6 +11,7 @@ claude-tgbot/                        ← THIS repo — pure code, also the plugi
 ├── bot.py                           ← PTB Application + stdout event stream (inbound only)
 ├── usage.py                         ← the usage report, loaded only with TELEGRAM_USAGE=1
 ├── strings.py                       ← every user-facing text, en + it, picked by TELEGRAM_LANG
+├── ccrules.py                       ← Claude Code's permission rules: its grammar and how they match, as measured
 ├── bin/tg-send                      ← every outbound send: synchronous Bot API call + receipt
 ├── bin/unit-name.sh                 ← service name of a consumer (claude-tgbot-<name>)
 ├── bin/install-{systemd,freebsd,consumer,memory}.sh  ← installer steps, idempotent

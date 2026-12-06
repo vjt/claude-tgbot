@@ -205,7 +205,7 @@ A `PermissionRequest` hook: when Claude Code is about to ask for a permission, e
 
 Another program running as the same user can answer too, through the same files (`permission.py`'s docstring has the format): the pending `<id>.json` carries what the DM shows and the rules «always» would store, its answer may name where it was given (the DMs then say so) and carry the «always» rules edited there, and `<id>.done` says how each request ended.
 
-The stored rule is narrower than Claude Code's own suggestion: built with `gate-permission.py`'s hints (below), one per simple command of a compound one; the exact file for Read/Edit/Write (as `//abs/path`: one slash is relative to the settings file; `Edit(…)` for a Write, since Claude Code checks writes against Edit rules and never consults a `Write(…)` one), the exact domain for WebFetch, the skill for Skill; other tools (MCP…) get Claude Code's suggestion. Behind the gate below, this hook rarely fires: the gate asks first.
+The stored rule is narrower than Claude Code's own suggestion: built with `gate-permission.py`'s hints (below), one per simple command of a compound one; the exact file for Read/Edit/Write/NotebookEdit (`ccrules.file_rule`: as `//abs/path`, since one slash is the project's; `Edit(…)` for a Write or a NotebookEdit, since Claude Code checks them against Edit rules and never consults a `Write(…)` one; no rule for a path holding a glob character or a parenthesis), the exact domain for WebFetch, the skill for Skill; other tools (MCP…) get Claude Code's suggestion. Behind the gate below, this hook rarely fires: the gate asks first.
 
 ### Permission gate: `hooks/gate-permission.py`
 

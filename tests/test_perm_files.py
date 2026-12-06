@@ -2,7 +2,7 @@
 """The permission hooks' files in <consumer>/perm/, with a stub tg-send (nothing reaches Telegram): the pending file
 grows what another answerer needs once the DMs are out, an answer from elsewhere (`via`, edited `rules`) is honoured
 and shown in the DMs, a bridge-style answer works as before, <id>.done records how each request ended.
-usage: python3 tests/test_perm_files.py   (stdlib only; copies hooks/ and strings.py next to a fake bin/tg-send)"""
+usage: python3 tests/test_perm_files.py   (stdlib only; copies hooks/, strings.py and ccrules.py next to a fake bin/tg-send)"""
 import json, os, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
@@ -23,7 +23,9 @@ root = tmp / "bridge"
 (root / "bin").mkdir()
 for f in ("permission.py", "gate-permission.py"):
     shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
-shutil.copy(REPO / "strings.py", root / "strings.py")
+for f in ("strings.py", "ccrules.py"):
+    if (REPO / f).exists():
+        shutil.copy(REPO / f, root / f)
 sends = tmp / "sends.log"
 stub = root / "bin" / "tg-send"
 stub.write_text(f"""#!{sys.executable}
@@ -139,6 +141,12 @@ out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash"
                      {"choice": "y", "by": "alice", "chat": 111})
 check("gate: a bridge yes, as before", out["hookSpecificOutput"]["permissionDecisionReason"] == "alice said yes on Telegram", out)
 
+# ---- file rules in Claude Code's form (ccrules.file_rule): a NotebookEdit's notebook_path
+nb = str(tmp / "out" / "n.ipynb")
+out, seen, pid = run("permission.py", [str(consumer)], {"tool_name": "NotebookEdit", "tool_input": {"notebook_path": nb, "new_source": "x"},
+                                                         "cwd": str(proj)}, {"choice": "a", "by": "alice", "chat": 111})
+check("NotebookEdit: notebook_path, Edit(//path) proposed and stored", seen and seen["rules"] == [f"Edit(/{nb})"]
+      and out["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["rules"] == [{"toolName": "Edit", "ruleContent": "/" + nb}], seen)
 # ---- nobody answers: <id>.done timeout; no admin: no pending left, nothing recorded
 (consumer / ".env").write_text("TELEGRAM_PERM_WAIT=1\nTELEGRAM_LANG=en\n")
 out, seen, pid = run("permission.py", [str(consumer)], hook)
