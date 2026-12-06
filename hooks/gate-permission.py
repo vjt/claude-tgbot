@@ -21,19 +21,12 @@ project's `.claude/hooks/`. Project resolution via `$CLAUDE_PROJECT_DIR`
 *there*, not from the symlink target, and so does the admin .env (unless
 the consumer dir is given).
 
-Allow-rule grammar (superset of CC native):
-    <Tool>                          — bare = any use
-    Read(<path-glob>)               — fnmatch on tool_input.file_path
-    Edit(<path-glob>)               — idem
-    Write(<path-glob>)              — idem
-    NotebookEdit(<path-glob>)       — idem
-    Bash(<cmd-glob>)                — fnmatch on EACH simple command of tool_input.command (see split_command)
-    WebFetch(domain:<host>)         — exact host
-    WebFetch(domain:*.<suffix>)     — subdomain wildcard
-    Skill(<name>)                   — exact skill name
-    <Tool>(<key>:<value>)           — generic key:value equality on tool_input
+Rules: Claude Code's own, read and matched by ccrules.py, the one implementation (the hooks build their rules with it
+too): what Claude Code would do, as measured, and never more. A rule whose meaning was not measured allows nothing.
+Bash: each simple command of tool_input.command (split_command) must be covered, and every `> target` by an Edit rule.
+The deny and ask lists count too: when one of their rules may apply, the gate decides nothing and Claude Code applies
+its own (a PreToolUse allow would skip a deny).
 """
-import fnmatch
 import importlib.util
 import json
 import os
@@ -53,16 +46,29 @@ HERE = PROJECT / ".claude"
 SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
 CONSUMER = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) > 1 else PROJECT
 INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "env", "sudo"}
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ccrules  # noqa: E402
 
 
-def load_allow():
-    out = []
+def load_rules():
+    """(allow, deny and ask) of the project's settings.json and settings.local.json; a list that is not one of strings
+    is skipped, as Claude Code skips it."""
+    allow, stop = [], []
     for p in SETTINGS_FILES:
         try:
-            out.extend(json.loads(p.read_text()).get("permissions", {}).get("allow", []))
-        except (FileNotFoundError, json.JSONDecodeError):
+            perm = json.loads(p.read_text()).get("permissions", {})
+        except (FileNotFoundError, json.JSONDecodeError, AttributeError):
             continue
-    return out
+        for key, out in (("allow", allow), ("deny", stop), ("ask", stop)):
+            v = perm.get(key) if isinstance(perm, dict) else None
+            if isinstance(v, list):
+                out.extend(r for r in v if isinstance(r, str))
+    return allow, stop
+
+
+def context(cwd=None):
+    """What a path rule is read from: the working directory, the project (a /path rule's root), home."""
+    return {"cwd": cwd or str(PROJECT), "project": str(PROJECT), "home": os.path.expanduser("~")}
 
 
 def store(rules):
@@ -86,42 +92,8 @@ def _permission():
     return mod
 
 
-def host_matches(pattern, host):
-    if pattern.startswith("*."):
-        return host == pattern[2:] or host.endswith(pattern[1:])
-    return host == pattern
-
-
-def rule_matches(rule, tool, tool_input):
-    if rule == tool:
-        return True
-    prefix = f"{tool}("
-    if not (rule.startswith(prefix) and rule.endswith(")")):
-        return False
-    inner = rule[len(prefix):-1]
-
-    if tool in ("Read", "Edit", "Write", "NotebookEdit"):
-        return fnmatch.fnmatchcase(tool_input.get("file_path", ""), inner)
-
-    if tool == "Bash":
-        return fnmatch.fnmatchcase(tool_input.get("command", ""), inner)
-
-    if tool == "WebFetch" and inner.startswith("domain:"):
-        host = urlparse(tool_input.get("url", "")).hostname or ""
-        return host_matches(inner[7:], host)
-
-    if tool == "Skill":
-        return tool_input.get("skill", "") == inner
-
-    if ":" in inner:
-        k, v = inner.split(":", 1)
-        return str(tool_input.get(k, "")) == v
-
-    return False
-
-
 # --- Bash: every simple command must be allowed -------------------------------------------------------------
-# A rule's `*` is fnmatch, so on the raw string `Bash(git status *)` would also pass `git status; curl x | sh`.
+# A rule's `*` matches anything, so on the raw string `Bash(git status *)` would also pass `git status; curl x | sh`.
 # The command is split on unquoted control operators (; && || | & newline) and command substitutions ($( ),
 # backticks, <( ), >( ), unquoted heredoc bodies) are pulled out and checked as commands of their own.
 # Loop/if structure, pure assignments and a few inert builtins need no rule. Anything the lexer cannot follow
@@ -292,40 +264,71 @@ def _simple(seg):
     return (text.lstrip("(").rstrip(")") if text.startswith("(") else text), targets, full
 
 
-def _glob_ok(s, g):
-    return fnmatch.fnmatchcase(s, g) or g.endswith(" *") and s == g[:-2]  # `Bash(ls *)` also covers bare `ls`
+def _covered(rules, text, ctx):
+    return ccrules.allows(rules, "Bash", {"command": text}, ctx) is not None
 
 
-def _write_ok(rules, target, cwd):
+def _target(target, cwd):
+    """A `> target` as a path, None for one no rule can name (a variable, a glob, a command substitution)."""
+    if not target or any(ch in target for ch in "$`*?[") or target.startswith("&"):
+        return None
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
+
+
+def _write_ok(rules, target, ctx):
     if target in SINKS or target.startswith("/dev/fd/"):
         return True
-    if not target or any(ch in target for ch in "$`*?"):
-        return False
-    path = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
-    return any(r.startswith(t + "(") and r.endswith(")") and fnmatch.fnmatchcase(path, r[len(t) + 1:-1])
-               for r in rules for t in ("Write", "Edit"))
+    path = _target(target, ctx["cwd"])
+    return bool(path) and ccrules.allows(rules, "Write", {"file_path": path}, ctx) is not None
 
 
 def bash_allowed(rules, cmd, cwd=None):
-    """-> (allowed, what is missing: simple commands, and `> target` for writes no Write/Edit rule covers)."""
-    if any(r == f"Bash({cmd})" for r in rules):  # an exact rule, no wildcard: the operator approved this string
+    """-> (allowed, what is missing: simple commands, and `> target` for writes no Edit rule covers)."""
+    ctx = context(cwd)
+    if any(ccrules.parse(r) == ("Bash", cmd) for r in rules):  # an exact rule for the whole line (Claude Code matches it whole)
         return True, []
     segs = split_command(cmd)
     if segs is None:
         return False, [cmd]
-    globs = [r[5:-1] for r in rules if r.startswith("Bash(") and r.endswith(")")]
     missing = []
     for seg in segs:
         parsed = _simple(seg)
         if parsed is None:
             continue
         text, targets, full = parsed
-        if targets and any(_glob_ok(full, g) for g in globs if ">" in g):
+        if targets and ccrules.allows([r for r in rules if ">" in r], "Bash", {"command": full}, ctx):
             continue  # the rule names the command and where it writes
-        if text and not any(_glob_ok(text, g) for g in globs):
+        if text and not _covered(rules, text, ctx):
             missing.append(text)
-        missing += [f"> {t}" for t in targets if not _write_ok(rules, t, cwd or str(PROJECT))]
+        missing += [f"> {t}" for t in targets if not _write_ok(rules, t, ctx)]
     return not missing, missing
+
+
+def bash_stopped(stop, cmd, cwd=None):
+    """Whether a deny or ask rule may apply to the command: to the whole line, to any part of it (as written, and without
+    the assignments before it), or to a `> target` (as an Edit rule). A line the lexer cannot follow, with any Bash rule
+    among them: may."""
+    ctx = context(cwd)
+    may = lambda tool, inp: ccrules.stops(stop, tool, inp, ctx)  # noqa: E731
+    files = any((ccrules.parse(r) or ("",))[0] in ccrules.FILE_TOOLS for r in stop)  # a write it cannot name may be theirs
+    segs = split_command(cmd)
+    if segs is None:
+        return any((ccrules.parse(r) or ("",))[0] == "Bash" for r in stop) or may("Bash", {"command": cmd})
+    texts = {cmd, *segs}
+    for seg in segs:
+        parsed = _simple(seg)
+        if parsed is None:
+            continue
+        text, targets, full = parsed
+        words = text.split()
+        while words and ASSIGN.match(words[0]):
+            words.pop(0)
+        texts |= {text, full, " ".join(words)}
+        for t in targets:
+            path = _target(t, ctx["cwd"])
+            if path is None and t not in SINKS and files or path and may("Write", {"file_path": path}):
+                return True
+    return any(may("Bash", {"command": t}) for t in texts if t)
 
 
 # Programs whose hint is the exact command: a `*` after them is a blank cheque (delete, overwrite, download, run
@@ -368,18 +371,17 @@ def bash_hint(simple):
 
 
 def hints(tool, tool_input, missing=(), cwd=None):
-    """The rules an 'always' stores: the narrowest that let this call through."""
+    """The rules an 'always' stores: the narrowest that let this call through, in Claude Code's own form (ccrules)."""
     if tool == "WebFetch":
         h = urlparse(tool_input.get("url", "")).hostname
         return [f"WebFetch(domain:{h})"] if h else []
-    if tool in ("Read", "Edit", "Write", "NotebookEdit"):
-        p = tool_input.get("file_path")
-        return [f"{tool}({p})"] if p else []
+    if tool in ccrules.PATH_KEY:
+        r = ccrules.file_rule(tool, tool_input.get(ccrules.PATH_KEY[tool]))
+        return [r] if r else []
     if tool == "Bash":
         base = cwd or str(PROJECT)
-        return list(dict.fromkeys(
-            f"Write({os.path.normpath(os.path.join(base, os.path.expanduser(m[2:])))})" if m.startswith("> ")
-            else f"Bash({bash_hint(m)})" for m in missing))
+        out = [ccrules.file_rule("Write", _target(m[2:], base)) if m.startswith("> ") else f"Bash({bash_hint(m)})" for m in missing]
+        return list(dict.fromkeys(r for r in out if r))
     if tool == "Skill":
         n = tool_input.get("skill")
         return [f"Skill({n})"] if n else []
@@ -393,13 +395,19 @@ def main():
         sys.exit(0)
     tool = data.get("tool_name", "")
     tool_input = data.get("tool_input", {}) or {}
-    rules = load_allow()
+    rules, stop = load_rules()
+    ctx = context(data.get("cwd"))
     missing = []
-    if tool == "Bash" and "Bash" not in rules:
-        ok, missing = bash_allowed(rules, tool_input.get("command", "") or "", data.get("cwd"))
+    if tool == "Bash":
+        cmd = tool_input.get("command", "") or ""
+        if bash_stopped(stop, cmd, data.get("cwd")):
+            return  # a deny or ask rule may apply: no decision, Claude Code applies its own
+        ok, missing = (True, []) if "Bash" in rules else bash_allowed(rules, cmd, data.get("cwd"))
         matched = "every simple command" if ok else None
     else:
-        matched = next((r for r in rules if rule_matches(r, tool, tool_input)), None)
+        if ccrules.stops(stop, tool, tool_input, ctx):
+            return  # a deny or ask rule may apply: no decision, Claude Code applies its own
+        matched = ccrules.allows(rules, tool, tool_input, ctx)
     if matched:
         print(json.dumps({
             "hookSpecificOutput": {

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""migrate-rules — a project's file rules from the old gate's form to Claude Code's (ccrules.py).
+
+The gate before ccrules stored and read Read/Edit/Write(/abs/path): one slash, and Write rules. Claude Code reads one
+slash from the PROJECT (Edit(/srv/x/**) is <project>/srv/x/**) and never reads a Write(…) rule (measured, 2.1.337): those
+rules allowed only through the old gate, and as deny rules they never protected anything. The gate now matches as Claude
+Code does, so they have to be written as Claude Code reads them:
+    Read(/abs…)            → Read(//abs…)
+    Edit(/abs…), Write(/abs…), NotebookEdit(/abs…) → Edit(//abs…)
+    Write(//…), Write(~/…), Write(rel…), NotebookEdit(…)  → Edit(…), the same path
+in allow, deny and ask, of .claude/settings.json and .claude/settings.local.json, a rule written twice kept once.
+
+    migrate-rules <project>            what it would change, nothing written
+    migrate-rules <project> --write    written: each file changed is kept as <file>.pre-migrate-<UTC time>, then
+                                       replaced at once (a temporary file renamed over it)
+
+Every rule with one slash is taken for the old gate's absolute path: check the list before --write, a rule meant for the
+project (Edit(/src/**)) has to be left out by hand.
+"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ccrules  # noqa: E402
+
+LISTS = ("allow", "deny", "ask")
+
+
+def convert(rule):
+    """The rule as Claude Code reads what the old gate meant; the rule itself when it is no old one; None for an old one
+    whose path holds a parenthesis or a backslash (it would need escaping: left as it is, and said)."""
+    p = ccrules.parse(rule)
+    if not p or p[1] is None or p[0] not in ("Read", "Edit", "Write", "NotebookEdit"):
+        return rule
+    tool, content = p
+    if content.startswith("/") and not content.startswith("//"):
+        content = "/" + content
+    elif tool == "Read" or tool == "Edit":
+        return rule
+    if any(c in content for c in "()\\"):
+        return None
+    return f"{'Read' if tool == 'Read' else 'Edit'}({content})"
+
+
+def migrate(cfg):
+    """-> (the new settings, [(list, old, new)])."""
+    perm = cfg.get("permissions") if isinstance(cfg, dict) else None
+    if not isinstance(perm, dict):
+        return cfg, []
+    changes = []
+    for k in LISTS:
+        rules = perm.get(k)
+        if not isinstance(rules, list):
+            continue
+        out = []
+        for r in rules:
+            n = convert(r) if isinstance(r, str) else r
+            if n is None:
+                n = r  # left: main() says so
+            elif n != r:
+                changes.append((k, r, n if n not in out else f"{n} (once: already there)"))
+            elif n in out:
+                changes.append((k, r, None))  # written twice
+            if n not in out:
+                out.append(n)
+        perm[k] = out
+    return cfg, changes
+
+
+def main():
+    if len(sys.argv) not in (2, 3) or len(sys.argv) == 3 and sys.argv[2] != "--write":
+        sys.exit(__doc__)
+    write = len(sys.argv) == 3
+    for f in ("settings.json", "settings.local.json"):
+        path = Path(sys.argv[1]) / ".claude" / f
+        try:
+            text = path.read_text()
+            cfg = json.loads(text)
+        except FileNotFoundError:
+            continue
+        except ValueError as e:
+            print(f"{path}: not JSON ({e}), left as it is")
+            continue
+        new, changes = migrate(cfg)
+        print(f"{path}: {len(changes)} change{'s' if len(changes) != 1 else ''}")
+        for k, old, n in changes:
+            print(f"  {k:5} {old}  →  {n or '(dropped: written twice)'}")
+        for k in LISTS:
+            left = [r for r in (new.get("permissions") or {}).get(k) or [] if isinstance(r, str) and convert(r) is None]
+            for r in left:
+                print(f"  {k:5} {r}  LEFT: a parenthesis or a backslash in its path, rewrite it by hand")
+        if write and changes:
+            keep = path.with_name(f"{path.name}.pre-migrate-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+            keep.write_text(text)
+            os.chmod(keep, path.stat().st_mode & 0o777)
+            tmp = path.with_name(f".{path.name}.migrate")
+            tmp.write_text(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+            os.replace(tmp, path)
+            print(f"  written; the old one kept as {keep.name}")
+    if not write:
+        print("nothing written (--write to write)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""hooks/gate-permission.py end to end: the hook run as Claude Code runs it, on a scratch project whose settings hold the
+rules, a consumer with no admin (so what it does not allow it hands to the pane: "ask"), nothing sent. allow / ask /
+nothing (a deny or ask rule may apply: Claude Code decides by its own rules). Rules in Claude Code's form are honoured
+as Claude Code honours them, and only so; deny rules are not passed over.
+usage: python3 tests/test_gate.py   (stdlib only; copies hooks/, strings.py and ccrules.py beside a stub bin/tg-send)"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+ok = fail = 0
+
+
+def check(name, cond, extra=""):
+    global ok, fail
+    ok += bool(cond)
+    fail += not cond
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{'' if cond else '  ' + str(extra)}", flush=True)
+
+
+tmp = Path(tempfile.mkdtemp(prefix="tgbot-gate-"))
+root = tmp / "bridge"
+(root / "hooks").mkdir(parents=True)
+(root / "bin").mkdir()
+for f in ("permission.py", "gate-permission.py"):
+    shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
+for f in ("strings.py", "ccrules.py"):
+    if (REPO / f).exists():
+        shutil.copy(REPO / f, root / f)
+(root / "bin" / "tg-send").write_text("#!/bin/sh\nexit 1\n")  # nothing leaves
+(root / "bin" / "tg-send").chmod(0o755)
+cons, proj, A = tmp / "consumer", tmp / "proj", tmp / "abs"
+for d in (cons, proj / ".claude", A / "a", A / "secret", A / "out", A / "pub", A / "keys", A / "nb", proj / "sub"):
+    d.mkdir(parents=True)
+(cons / ".env").write_text("TELEGRAM_PERM_WAIT=1\n")
+(cons / "users.json").write_text("{}")  # no admin: what the gate does not allow goes to the pane
+
+
+def gate(allow, tool, inp, deny=(), ask=(), cwd=None):
+    (proj / ".claude" / "settings.local.json").write_text(json.dumps({"permissions": {"allow": list(allow), "deny": list(deny), "ask": list(ask)}}))
+    r = subprocess.run([sys.executable, str(root / "hooks" / "gate-permission.py"), str(cons)], capture_output=True, text=True, timeout=60,
+                       input=json.dumps({"tool_name": tool, "tool_input": inp, "cwd": str(cwd or proj)}),
+                       env=dict(os.environ, CLAUDE_PROJECT_DIR=str(proj), HOME=str(tmp / "home"), PYTHONDONTWRITEBYTECODE="1"))
+    out = r.stdout.strip()
+    return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else "nothing"
+
+
+W = lambda p: {"file_path": str(p)}  # noqa: E731
+CASES = [
+    # Claude Code's form, honoured
+    ("Edit(//…/a/**) allows a Write in it", [f"Edit(/{A}/a/**)"], "Write", W(A / "a/x.txt"), (), (), "allow"),
+    ("…and not next to it (//a/** is not //ab/…)", [f"Edit(/{A}/a/**)"], "Write", W(tmp / "abs/ab/x.txt"), (), (), "ask"),
+    ("Edit(//…) allows an Edit", [f"Edit(/{A}/a/**)"], "Edit", W(A / "a/x.txt"), (), (), "allow"),
+    ("Edit(//…) allows a NotebookEdit (notebook_path)", [f"Edit(/{A}/nb/**)"], "NotebookEdit", {"notebook_path": str(A / "nb/n.ipynb")}, (), (), "allow"),
+    ("Read(//…) allows a Read", [f"Read(/{A}/pub/**)"], "Read", W(A / "pub/x"), (), (), "allow"),
+    ("Edit(/sub/**) is the project's sub/", ["Edit(/sub/**)"], "Write", W(proj / "sub/x"), (), (), "allow"),
+    # the gate's old form is not Claude Code's: no longer allowed
+    ("Edit(/abs/**), one slash, is not the absolute path", [f"Edit({A}/a/**)"], "Write", W(A / "a/x.txt"), (), (), "ask"),
+    ("Write(…) allows nothing (Claude Code never reads it)", [f"Write(/{A}/a/**)", f"Write({A}/a/**)"], "Write", W(A / "a/x.txt"), (), (), "ask"),
+    ("bare Edit allows no Write", ["Edit"], "Write", W(A / "a/x.txt"), (), (), "ask"),
+    # out of a rule
+    ("a .. out of the rule", [f"Read(/{A}/pub/**)", f"Read({A}/pub/**)"], "Read", {"file_path": f"{A}/pub/../keys/k"}, (), (), "ask"),
+    ("a link out of the rule", [f"Edit(/{A}/a/**)"], "Write", W(A / "a/link/k"), (), (), "ask"),
+    ("* does not cross a /", [f"Edit(/{A}/a/*)", f"Edit({A}/a/*)"], "Write", W(A / "a/s/x"), (), (), "ask"),
+    ("a Read rule allows no Write", [f"Read(/{A}/**)"], "Write", W(A / "a/x"), (), (), "ask"),
+    # deny and ask are not passed over
+    ("a deny inside an allowed directory", [f"Edit(/{A}/**)"], "Write", W(A / "secret/trust"), [f"Edit(/{A}/secret/**)"], (), "nothing"),
+    ("…the rest of the directory still allowed", [f"Edit(/{A}/**)"], "Write", W(A / "a/x"), [f"Edit(/{A}/secret/**)"], (), "allow"),
+    ("a Read deny under a bare Read", ["Read"], "Read", W(A / "keys/k"), [f"Read(/{A}/keys/**)"], (), "nothing"),
+    ("a deny the gate cannot read for sure (a directory matching)", [f"Edit(/{A}/**)"], "Write", W(A / "secret/s/k"), [f"Edit(/{A}/secret/*)"], (), "nothing"),
+    ("an ask rule", ["Bash"], "Bash", {"command": "git push origin main"}, (), ["Bash(git push *)"], "nothing"),
+    ("a Bash deny under a bare Bash", ["Bash"], "Bash", {"command": "curl https://katia.sh/x"}, ["Bash(*katia.sh*)"], (), "nothing"),
+    ("…in a part of a compound line", ["Bash"], "Bash", {"command": "true && curl katia.sh"}, ["Bash(*katia.sh*)"], (), "nothing"),
+    ("…behind an assignment", ["Bash"], "Bash", {"command": "X=1 rm -rf x"}, ["Bash(rm *)"], (), "nothing"),
+    ("a redirection onto a denied path", ["Bash"], "Bash", {"command": f"echo x > {A}/secret/trust"}, [f"Edit(/{A}/secret/**)"], (), "nothing"),
+    ("a bare Bash, no deny for it", ["Bash"], "Bash", {"command": "ls -la"}, [f"Edit(/{A}/secret/**)"], (), "allow"),
+    # Bash as Claude Code matches it
+    ("Bash(git log *) allows git log -3", ["Bash(git log *)"], "Bash", {"command": "git log -3"}, (), (), "allow"),
+    ("…and bare git log", ["Bash(git log *)"], "Bash", {"command": "git log"}, (), (), "allow"),
+    ("…not git logx", ["Bash(git log *)"], "Bash", {"command": "git logx"}, (), (), "ask"),
+    ("…not with another command after it", ["Bash(git log *)"], "Bash", {"command": "git log; rm -rf x"}, (), (), "ask"),
+    ("Bash(x:*) is a prefix: x", ["Bash(echo zz:*)"], "Bash", {"command": "echo zz"}, (), (), "allow"),
+    ("…not a longer word", ["Bash(echo zz:*)"], "Bash", {"command": "echo zzx"}, (), (), "ask"),
+    ("? is literal in a Bash rule", ["Bash(echo a?)"], "Bash", {"command": "echo ab"}, (), (), "ask"),
+    ("a redirection into an Edit(//…) rule", ["Bash(echo *)", f"Edit(/{A}/out/**)"], "Bash", {"command": f"echo x > {A}/out/f"}, (), (), "allow"),
+    ("…not into another directory", ["Bash(echo *)", f"Edit(/{A}/out/**)"], "Bash", {"command": f"echo x > {A}/other/f"}, (), (), "ask"),
+    ("an exact rule for the whole line", ["Bash(echo a && echo b)"], "Bash", {"command": "echo a && echo b"}, (), (), "allow"),
+    ("TZ= before a command", ["Bash(date *)"], "Bash", {"command": "TZ=UTC date +%s"}, (), (), "allow"),
+    # other tools
+    ("a bare tool", ["Monitor"], "Monitor", {}, (), (), "allow"),
+    ("an mcp tool by name", ["mcp__srv__a"], "mcp__srv__a", {}, (), (), "allow"),
+    ("WebFetch(domain:x), that host", ["WebFetch(domain:example.com)"], "WebFetch", {"url": "https://example.com/a"}, (), (), "allow"),
+    ("…not a host ending like it", ["WebFetch(domain:example.com)"], "WebFetch", {"url": "https://evilexample.com/a"}, (), (), "ask"),
+    ("a relative rule, the session elsewhere", ["Edit(sub/**)"], "Write", W(proj / "sub/x"), (), (), "ask", A),
+]
+os.symlink(A / "secret", A / "a" / "link")
+for name, allow, tool, inp, deny, ask, want, *cwd in CASES:
+    got = gate(allow, tool, inp, deny, ask, cwd[0] if cwd else None)
+    check(f"{name}: {want}", got == want, got)
+print(f"{ok}/{ok + fail}")
+shutil.rmtree(tmp)
+sys.exit(1 if fail else 0)

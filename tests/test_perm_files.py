@@ -141,12 +141,23 @@ out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash"
                      {"choice": "y", "by": "alice", "chat": 111})
 check("gate: a bridge yes, as before", out["hookSpecificOutput"]["permissionDecisionReason"] == "alice said yes on Telegram", out)
 
-# ---- file rules in Claude Code's form (ccrules.file_rule): a NotebookEdit's notebook_path
+# ---- file rules in Claude Code's form, from both hooks (ccrules.file_rule): a NotebookEdit's notebook_path; the gate's
+# «always» on a Write
 nb = str(tmp / "out" / "n.ipynb")
 out, seen, pid = run("permission.py", [str(consumer)], {"tool_name": "NotebookEdit", "tool_input": {"notebook_path": nb, "new_source": "x"},
                                                          "cwd": str(proj)}, {"choice": "a", "by": "alice", "chat": 111})
 check("NotebookEdit: notebook_path, Edit(//path) proposed and stored", seen and seen["rules"] == [f"Edit(/{nb})"]
       and out["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["rules"] == [{"toolName": "Edit", "ruleContent": "/" + nb}], seen)
+gw = str(tmp / "out" / "gate.txt")
+out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Write", "tool_input": {"file_path": gw, "content": "x"}, "cwd": str(proj)},
+                     {"choice": "a", "by": "alice", "chat": 111})
+local = json.loads((proj / ".claude" / "settings.local.json").read_text())
+check("gate, Write «always»: Edit(//path) proposed and stored", seen and seen["rules"] == [f"Edit(/{gw})"] and f"Edit(/{gw})" in local["permissions"]["allow"]
+      and out["hookSpecificOutput"]["permissionDecision"] == "allow", (seen and seen["rules"], local))
+out = subprocess.run([sys.executable, str(root / "hooks" / "gate-permission.py"), str(consumer)], capture_output=True, text=True, env=env, timeout=30,
+                     input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": gw, "content": "y"}, "cwd": str(proj)})).stdout
+check("…and the next Write of it is allowed by that rule", json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "allow", out)
+
 # ---- nobody answers: <id>.done timeout; no admin: no pending left, nothing recorded
 (consumer / ".env").write_text("TELEGRAM_PERM_WAIT=1\nTELEGRAM_LANG=en\n")
 out, seen, pid = run("permission.py", [str(consumer)], hook)
