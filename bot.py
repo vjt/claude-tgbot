@@ -1319,9 +1319,10 @@ async def _sweep_loop() -> None:
 
 
 async def _usage_loop() -> None:
-    """A usage sample every SAMPLE_EVERY whether anyone asks or not: the 12-hour pace needs them."""
+    """A usage sample every SAMPLE_EVERY whether anyone asks or not: the 12-hour pace needs them. An answer
+    another bridge of the same account got in the last SAMPLE_EVERY serves: one call per account, not per bridge."""
     while True:
-        data = await asyncio.to_thread(USAGE.fetch)
+        data = await asyncio.to_thread(USAGE.fetch, SAMPLE_EVERY)
         if isinstance(data, str):
             log("*", f"usage sample: {data}")
         await asyncio.sleep(SAMPLE_EVERY)

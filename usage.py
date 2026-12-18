@@ -17,6 +17,13 @@ Every fetch leaves a (time, weekly percent, reset) sample in the bridge's sample
 week's, and the bridge fetches every SAMPLE_EVERY on its own, so the samples are there whether anyone
 asks or not.
 
+One call per account, not per bridge: the endpoint answers 429 when several bridges of the same account
+ask in the same second (four on one host did, every 10 minutes). Bridges that read the same credentials
+file share the last answer in $XDG_CACHE_HOME/claude-tgbot/usage-<key>.json (default ~/.cache; key = a
+hash of the file's real path), under a flock, so only one of them calls: an answer serves every bridge
+for CACHE_TTL, and their samplers for SAMPLE_EVERY. A failed call is shared too, for CACHE_TTL (or the
+429's Retry-After, if longer), so the others do not pile on; once it expires the next one tries again.
+
 The verdict is the day's budget: what is left of the week at midnight (TELEGRAM_TZ), shared over the
 time left to the reset in proportion to today's share of it (a full day in mid-week, the hours from the
 week's start to midnight on its first day, everything left on its last). Spent today = the percent now
@@ -46,6 +53,8 @@ is there, not the 5-hour window.
 """
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -80,6 +89,9 @@ SERVICE = {"degraded_performance": OK, "under_maintenance": RISK, "partial_outag
 class Usage:
     def __init__(self, env: dict[str, str], samples: str | None = None):
         self.creds = os.path.expanduser(env.get("TELEGRAM_USAGE_CREDS") or "~/.claude/.credentials.json")
+        key = hashlib.sha256(os.path.realpath(self.creds).encode()).hexdigest()[:16]
+        cache = env.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        self.shared = os.path.join(cache, "claude-tgbot", f"usage-{key}.json")
         self.t = strings.using(env.get("TELEGRAM_LANG"))
         tz = env.get("TELEGRAM_TZ")
         self.tz: tzinfo | None = ZoneInfo(tz) if tz else None
@@ -98,32 +110,102 @@ class Usage:
 
     # ---- data ------------------------------------------------------------
 
-    def fetch(self) -> dict | str:
-        """The usage JSON, or an error string. Blocking: call it from a thread."""
+    def fetch(self, max_age: float = CACHE_TTL) -> dict | str:
+        """The usage JSON, or an error string. Blocking: call it from a thread. max_age: how old an answer
+        may be, this bridge's or another's from the shared file (the sampler takes one up to SAMPLE_EVERY)."""
         at, data = self._cache
-        if data and time.time() - at < CACHE_TTL:
+        if data and time.time() - at < max_age:
             return data
         try:
             with open(self.creds) as f:
                 tok = json.load(f)["claudeAiOauth"]["accessToken"]
         except (OSError, ValueError, KeyError) as e:
             return self.t("usage.creds", err=type(e).__name__)
+        lock = None
+        try:
+            os.makedirs(os.path.dirname(self.shared), exist_ok=True)
+            lock = open(f"{self.shared}.lock", "a")
+            fcntl.flock(lock, fcntl.LOCK_EX)  # the holder waits at most the call's timeout
+        except OSError:
+            pass  # no shared file: this bridge calls on its own, as before
+        try:
+            shared = self._shared_read() if lock else {}
+            now = time.time()
+            ok, err = shared.get("ok"), shared.get("err")
+            if ok and now - ok["at"] < max_age:
+                at, data = ok["at"], ok["data"]
+            elif err and now < err["until"]:
+                return self._error(err["code"])
+            else:
+                result = self._call(tok)
+                if lock:
+                    shared[result[0]] = result[1]
+                    self._shared_write(shared)
+                if result[0] == "err":
+                    return self._error(result[1]["code"])
+                at, data = result[1]["at"], result[1]["data"]
+        finally:
+            if lock:
+                lock.close()  # releases the flock
+        self._cache = (at, data)
+        self._sample(data, at)
+        return data
+
+    def _call(self, tok: str) -> tuple[str, dict]:
+        """One call to the endpoint: ("ok", {at, data}) or ("err", {at, until, code}). A failure holds for
+        CACHE_TTL, or the 429's Retry-After when that is longer."""
         req = urllib.request.Request(USAGE_URL, headers={
             "Authorization": f"Bearer {tok}",
             "anthropic-beta": "oauth-2025-04-20",
         })
+        now, wait = time.time(), 0.0
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 data = json.load(r)
         except urllib.error.HTTPError as e:
-            return f"HTTP {e.code}"
+            code = ["http", e.code]
+            try:
+                wait = float(e.headers.get("Retry-After") or 0)
+            except (TypeError, ValueError):
+                pass  # an HTTP date: CACHE_TTL
         except (OSError, ValueError) as e:
-            return self.t("usage.fetch_error", err=type(e).__name__)
-        if not isinstance(data, dict):
-            return self.t("usage.bad_answer")
-        self._cache = (time.time(), data)
-        self._sample(data, time.time())
-        return data
+            code = ["fetch", type(e).__name__]
+        else:
+            if isinstance(data, dict):
+                return "ok", {"at": now, "data": data}
+            code = ["bad"]
+        return "err", {"at": now, "until": now + max(CACHE_TTL, wait), "code": code}
+
+    def _error(self, code: list) -> str:
+        if code[0] == "http":
+            return f"HTTP {code[1]}"
+        if code[0] == "fetch":
+            return self.t("usage.fetch_error", err=code[1])
+        return self.t("usage.bad_answer")
+
+    def _shared_read(self) -> dict:
+        """{"ok": {at, data}, "err": {at, until, code}}, either missing; {} when unreadable."""
+        try:
+            with open(self.shared) as f:
+                rec = json.load(f)
+            ok, err = rec.get("ok"), rec.get("err")
+            out = {}
+            if isinstance(ok, dict) and isinstance(ok.get("data"), dict):
+                out["ok"] = {"at": float(ok["at"]), "data": ok["data"]}
+            if isinstance(err, dict) and isinstance(err.get("code"), list) and err["code"]:
+                out["err"] = {"at": float(err["at"]), "until": float(err["until"]), "code": err["code"]}
+            return out
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return {}
+
+    def _shared_write(self, rec: dict) -> None:
+        tmp = f"{self.shared}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(rec, f)
+            os.replace(tmp, self.shared)
+        except OSError:
+            pass
 
     def _sample(self, data: dict, now: float) -> None:
         """Keep this fetch's weekly percent, for the current week: the pace and the midnight sample need the
