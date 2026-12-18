@@ -50,7 +50,7 @@ from telegram.ext import (
 )
 
 import strings
-from usage import OK, OUT, SAMPLE_EVERY, Usage
+from usage import CACHE_TTL, OK, OUT, SAMPLE_EVERY, Usage
 
 # Consumer owns state. Bridge is pure code — no .env, logs, or inbox in
 # the bridge repo. The systemd unit (shipped by the consumer) sets
@@ -1319,13 +1319,19 @@ async def _sweep_loop() -> None:
 
 
 async def _usage_loop() -> None:
-    """A usage sample every SAMPLE_EVERY whether anyone asks or not: the 12-hour pace needs them. An answer
-    another bridge of the same account got in the last SAMPLE_EVERY serves: one call per account, not per bridge."""
+    """A usage sample in every slot of SAMPLE_EVERY (wall clock) whether anyone asks or not: the 12-hour pace and
+    the midnight sample need them. Every bridge of the account wakes at the slot's start and takes any answer from
+    that slot, so one of them calls (usage.py). A failure is tried again after CACHE_TTL while the slot lasts; a
+    held one (Retry-After) costs no call."""
     while True:
-        data = await asyncio.to_thread(USAGE.fetch, SAMPLE_EVERY)
+        slot = time.time() // SAMPLE_EVERY * SAMPLE_EVERY
+        data = await asyncio.to_thread(USAGE.fetch, slot)
         if isinstance(data, str):
             log("*", f"usage sample: {data}")
-        await asyncio.sleep(SAMPLE_EVERY)
+            if time.time() + CACHE_TTL < slot + SAMPLE_EVERY:
+                await asyncio.sleep(CACHE_TTL)
+                continue
+        await asyncio.sleep(max(0.0, slot + SAMPLE_EVERY - time.time()))
 
 
 async def _post_init(app: Application) -> None:

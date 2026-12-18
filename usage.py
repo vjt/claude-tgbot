@@ -21,8 +21,10 @@ One call per account, not per bridge: the endpoint answers 429 when several brid
 ask in the same second (four on one host did, every 10 minutes). Bridges that read the same credentials
 file share the last answer in $XDG_CACHE_HOME/claude-tgbot/usage-<key>.json (default ~/.cache; key = a
 hash of the file's real path), under a flock, so only one of them calls: an answer serves every bridge
-for CACHE_TTL, and their samplers for SAMPLE_EVERY. A failed call is shared too, for CACHE_TTL (or the
-429's Retry-After, if longer), so the others do not pile on; once it expires the next one tries again.
+for CACHE_TTL. The samplers wake together at the start of each slot of SAMPLE_EVERY (wall clock) and
+take any answer from that slot: one call per slot per account, one sample per slot per bridge. A failed
+call is shared too, for CACHE_TTL (or the 429's Retry-After, if longer), so the others do not pile on;
+the samplers try again after CACHE_TTL while the slot lasts.
 
 The verdict is the day's budget: what is left of the week at midnight (TELEGRAM_TZ), shared over the
 time left to the reset in proportion to today's share of it (a full day in mid-week, the hours from the
@@ -110,11 +112,13 @@ class Usage:
 
     # ---- data ------------------------------------------------------------
 
-    def fetch(self, max_age: float = CACHE_TTL) -> dict | str:
-        """The usage JSON, or an error string. Blocking: call it from a thread. max_age: how old an answer
-        may be, this bridge's or another's from the shared file (the sampler takes one up to SAMPLE_EVERY)."""
+    def fetch(self, since: float | None = None) -> dict | str:
+        """The usage JSON, or an error string. Blocking: call it from a thread. since: the oldest answer
+        that serves, this bridge's or another's from the shared file (default CACHE_TTL ago; the sampler
+        passes the start of its slot)."""
+        since = time.time() - CACHE_TTL if since is None else since
         at, data = self._cache
-        if data and time.time() - at < max_age:
+        if data and at >= since:
             return data
         try:
             with open(self.creds) as f:
@@ -132,7 +136,7 @@ class Usage:
             shared = self._shared_read() if lock else {}
             now = time.time()
             ok, err = shared.get("ok"), shared.get("err")
-            if ok and now - ok["at"] < max_age:
+            if ok and ok["at"] >= since:
                 at, data = ok["at"], ok["data"]
             elif err and now < err["until"]:
                 return self._error(err["code"])
@@ -215,7 +219,7 @@ class Usage:
             return
         pct, reset = week[0]
         keep = [s for s in self.samples if abs(s[2] - reset) < 3600 and now - s[0] < WEEK]
-        if keep and now - keep[-1][0] < SAMPLE_EVERY:
+        if keep and keep[-1][0] // SAMPLE_EVERY >= now // SAMPLE_EVERY:  # one per slot of SAMPLE_EVERY
             self.samples = keep
             return
         self.samples = keep + [(now, pct, reset)]
