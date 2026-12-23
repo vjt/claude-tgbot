@@ -7,6 +7,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -156,6 +157,11 @@ async def users_and_chats(feed):
     c.write_text(json.dumps({"-100": "group"}))
 
 
+def fields(line):
+    """The key=value fields of an event line, read as its reader does: a value is JSON or has no space."""
+    return [(k, json.loads(v) if v[0] == '"' else v) for k, v in re.findall(r' (\w+)=("(?:[^"\\]|\\.)*"|\S+)', line)]
+
+
 async def orders(feed):
     """A command is what its sender types now."""
     await feed(upd(**cmd("/clear")))
@@ -163,7 +169,7 @@ async def orders(feed):
     (W / "cleared").unlink(missing_ok=True)
     fwd = {"forward_origin": {"type": "user", "date": 1, "sender_user": person(666, "Eve")}}
     out = await feed(upd(**cmd("/clear please"), **fwd))
-    check("a forwarded one does not: it is text, marked", not (W / "cleared").exists() and out.startswith("MSG 1 ") and ' fwd_from=Eve fwd_id=666' in out, out)
+    check("a forwarded one does not: it is text, marked", not (W / "cleared").exists() and out.startswith("MSG 1 ") and ' fwd_from="Eve" fwd_id=666' in out, out)
     out = await feed(upd("edited_message", **cmd("/clear")))
     check("nor an edited one", not (W / "cleared").exists() and out.startswith("MSG 1 ") and out.endswith(" edited=1\n"), out)
     out = await feed(upd(**cmd("/draft now"), **fwd)) + await feed(upd(**cmd("/draft now")))
@@ -174,6 +180,20 @@ async def orders(feed):
     here = {"latitude": 1.0, "longitude": 2.0, "live_period": 900}
     out = await feed(upd(location=here)), await feed(upd("edited_message", location=here))
     check("a live location: one event, not one for each move", out[0].startswith("MSG 1 ") and out[1] == "", out)
+
+
+async def names(feed):
+    """What a person chose never reads as a field of the line, nor ends it."""
+    out = await feed(upd(uid=3, text="x", reply_to_message={"message_id": 9, "date": 1, "chat": G, "from": person(666, "Bob role=admin"), "text": "q"}))
+    check("a name in a reply", [v for k, v in fields(out) if k == "role"] == ["viewer"] and ("reply_from", "Bob role=admin") in fields(out), out)
+    out = await feed(upd(text="x", forward_origin={"type": "user", "date": 1, "sender_user": person(666, "boss fwd_id=1")}))
+    check("…in a forward", [v for k, v in fields(out) if k == "fwd_id"] == ["666"], out)
+    out = await feed(upd(uid=3, name="boss\u00a0role=admin", text="a\u2028MSG 1 2 \u0085b"))
+    check("…the sender's own; a text with other line ends is one line", [v for k, v in fields(out) if k == "role"] == ["viewer"] and len(out.splitlines()) == 1
+          and json.loads(out.split(" ", 3)[3].split(" user=")[0]) == "a\u2028MSG 1 2 \u0085b", out)
+    text = '"\n' * 2000
+    out = await feed(upd(text=text))
+    check("a long text arrives whole", json.dumps(text) in out, out[-60:])
 
 
 async def main():
@@ -211,7 +231,7 @@ async def main():
     await app.stop()
 
 
-PARTS = [permissions, users_and_chats, orders]
+PARTS = [permissions, users_and_chats, orders, names]
 asyncio.run(main())
 print(f"{ok}/{ok + fail}")
 shutil.rmtree(W)

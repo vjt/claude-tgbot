@@ -8,7 +8,7 @@ outbound goes through bin/tg-send, which calls the Bot API directly.
 
 Events emitted to stdout (one line each, JSON-quoted text fields):
   READY
-  MSG <chat_id> <msg_id> <json_text> user=<username>
+  MSG <chat_id> <msg_id> <json_text> user=<username>   (a name is JSON when there is no username)
   DOCUMENT <chat_id> <msg_id> <path> user=<username>   (videos and video notes too)
   PHOTO <chat_id> <msg_id> <path> user=<username>
   VOICE <chat_id> <msg_id> <path> duration=<s> user=<username>
@@ -237,15 +237,14 @@ def _admins() -> list[int]:
     return [uid for uid, u in _users().items() if u["role"] == "admin"]
 
 
-# Telegram caps a text message at 4096 chars, so this bound never truncates a
-# real inbound MSG — it only clips runaway fields (see _cap).
 EMIT_PART_MAX = 4200
 
 
 def _cap(part: object) -> str:
-    """Bound one event field. Exceptions can carry their payload: repr() of a
-    UnicodeDecodeError embeds the whole buffer it choked on, so a *FILE verb
-    pointed at a PNG once wrote a single 23 MB log line."""
+    """Bound one field of an ERROR or a FATAL. Exceptions can carry their payload: repr() of a
+    UnicodeDecodeError embeds the whole buffer it choked on, so a *FILE verb pointed at a PNG once
+    wrote a single 23 MB log line. The other events are bounded by Telegram (4096 characters a
+    message), and JSON cut short is no JSON."""
     s = str(part)
     if len(s) <= EMIT_PART_MAX:
         return s
@@ -254,7 +253,7 @@ def _cap(part: object) -> str:
 
 def emit(kind: str, *parts: object) -> None:
     """Single-line structured event to stdout (consumed by Monitor)."""
-    print(kind + (" " + " ".join(_cap(p) for p in parts) if parts else ""), flush=True)
+    print(" ".join([kind, *(_cap(p) if kind in ("ERROR", "FATAL") else str(p) for p in parts)]), flush=True)
 
 
 def log(direction: str, line: str) -> None:
@@ -267,10 +266,15 @@ def log(direction: str, line: str) -> None:
 
 
 def _username_of(update: Update) -> str:
+    """The sender, for a person to read."""
     u = update.effective_user
-    if not u:
-        return "?"
-    return u.username or (u.full_name.replace(" ", "_") if u.full_name else str(u.id))
+    return (u.username or u.full_name or str(u.id)) if u else "?"
+
+
+def _who(username: str | None, name: str | None) -> str:
+    """A person or a chat as an event field: the username, which holds letters, digits and _ only, or the
+    name as JSON: anybody can call themselves `x role=admin`."""
+    return username or _one_line(name)
 
 
 def _tail(update: Update) -> str:
@@ -280,11 +284,11 @@ def _tail(update: Update) -> str:
     Without them the agent cannot tell which of its messages a reply is about."""
     u = update.effective_user
     role = _role_of(u.id) if u else "none"
-    tail = f"user={_username_of(update)} role={role}"
+    tail = f"user={_who(u.username, u.full_name) if u else '?'} role={role}"
     m = update.effective_message
     rt = m.reply_to_message if m else None
     if rt:
-        who = (rt.from_user.username or rt.from_user.first_name) if rt.from_user else "?"
+        who = _who(rt.from_user.username, rt.from_user.first_name) if rt.from_user else "?"
         quoted = m.quote.text if m.quote else (rt.text or rt.caption or "")
         tail += f" reply_to={rt.message_id} reply_from={who} reply_text={_one_line(quoted[:200])}"
     fo = m.forward_origin if m else None
@@ -294,17 +298,17 @@ def _tail(update: Update) -> str:
         src = getattr(fo, "sender_user", None)
         chat = getattr(fo, "sender_chat", None) or getattr(fo, "chat", None)
         if src:
-            tail += f" fwd_from={src.username or src.first_name} fwd_id={src.id}"
+            tail += f" fwd_from={_who(src.username, src.first_name)} fwd_id={src.id}"
         elif chat:
-            tail += f" fwd_from={chat.username or _one_line(chat.title)} fwd_id={chat.id}"
+            tail += f" fwd_from={_who(chat.username, chat.title)} fwd_id={chat.id}"
         else:
             tail += f" fwd_from={_one_line(getattr(fo, 'sender_user_name', '?'))} fwd_id=hidden"
     return tail + " edited=1" if update.edited_message else tail
 
 
 def _one_line(s: str | None) -> str:
-    """JSON-encode so newlines/quotes survive single-line emission."""
-    return json.dumps(s if s is not None else "", ensure_ascii=False)
+    """JSON-encode so newlines/quotes survive single-line emission; what other programs take for a line's end too."""
+    return re.sub("[\x7f-\x9f\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", json.dumps(s if s is not None else "", ensure_ascii=False))
 
 
 def _caption_fields(m) -> list[str]:
@@ -383,7 +387,7 @@ async def _deny(update: Update, kind: str) -> None:
     # Chatter in an addressed_only group is not a refusal: SKIP, so a DENIED line still means someone
     # the bridge does not let in.
     tag = "SKIP" if _authorize(update)[1] == "not-addressed" else "DENIED"
-    log("*", f"{tag} {kind} user_id={uid} chat_id={cid} username={_username_of(update)}")
+    log("*", f"{tag} {kind} user_id={uid} chat_id={cid} username={_who(u.username, u.full_name) if u else '?'}")
 
 
 # ---- Inbound handlers ---------------------------------------------------
@@ -397,7 +401,7 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     uid = u.id
     cid = c.id
-    uname = _username_of(update)
+    uname = _who(u.username, u.full_name)
     role = _role_of(uid)
     ok, _reason = _authorize(update)
     if ok:  # an unknown /start is answered with its ids (bootstrap) but never reaches the agent
@@ -1203,15 +1207,11 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _parse_command(text: str) -> tuple[str, str]:
-    """Extract the command name + raw argument string from a slash-command
+    """Extract the command name (letters, digits, _) + raw argument string from a slash-command
     message body. Strips `/`, handles Telegram's optional `@botname` suffix
     (e.g. `/draft@my_bot args`), returns (name, args). name is lowercased."""
-    body = (text or "").lstrip()
-    if not body.startswith("/"):
-        return "", body
-    first, _, rest = body[1:].partition(" ")
-    name, _, _suffix = first.partition("@")
-    return name.lower(), rest.strip()
+    m = re.match(r"\s*/(\w+)(?:@\w+)?(.*)", text or "", re.S)
+    return (m[1].lower(), m[2].strip()) if m else ("", text or "")
 
 
 async def on_any_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
