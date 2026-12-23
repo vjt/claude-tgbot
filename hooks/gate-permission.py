@@ -25,8 +25,8 @@ Rules: Claude Code's own, read and matched by ccrules.py, the one implementation
 too): what Claude Code would do, as measured, and never more. A rule whose meaning was not measured allows nothing.
 Bash: each simple command of tool_input.command (as bashline.py reads it) must be covered, and every `> target` by an Edit
 rule.
-The deny and ask lists count too: when one of their rules may apply, the gate decides nothing and Claude Code applies
-its own (a PreToolUse allow would skip a deny).
+The deny and ask lists count too, the user's and the managed ones included: when one of their rules may apply, the gate
+decides nothing and Claude Code applies its own (which it does over a hook's allow as well: measured on 2.1.357).
 """
 import importlib.util
 import json
@@ -45,6 +45,8 @@ _cpd = os.environ.get("CLAUDE_PROJECT_DIR")
 PROJECT = Path(_cpd) if _cpd else Path(__file__).parent.parent.parent
 HERE = PROJECT / ".claude"
 SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
+USER_SETTINGS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser() / "settings.json"
+MANAGED = [Path(d) / "managed-settings.json" for d in ("/etc/claude-code", "/Library/Application Support/ClaudeCode")]
 CONSUMER = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) > 1 else PROJECT
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bashline  # noqa: E402
@@ -52,10 +54,11 @@ import ccrules  # noqa: E402
 
 
 def load_rules():
-    """(allow, deny and ask, the first file that is not settings or None). A list that is not one of strings is skipped, as
+    """(allow, deny and ask, the first file that is not settings or None). Allow rules from the project's two files only;
+    deny and ask also from the user's settings and the managed ones. A list that is not one of strings is skipped, as
     Claude Code skips it; a file that does not parse may deny anything, so the caller lets no rule allow."""
     allow, stop, broken = [], [], None
-    for p in SETTINGS_FILES:
+    for p in (*SETTINGS_FILES, USER_SETTINGS, *MANAGED, *(f for d in MANAGED for f in sorted(d.with_suffix(".d").glob("*.json")))):
         try:
             cfg = json.loads(p.read_text())
         except FileNotFoundError:
@@ -68,8 +71,10 @@ def load_rules():
             continue
         for key, out in (("allow", allow), ("deny", stop), ("ask", stop)):
             v = perm.get(key)
-            if isinstance(v, list):
+            if isinstance(v, list) and (key != "allow" or p in SETTINGS_FILES):
                 out.extend(r for r in v if isinstance(r, str))
+                if p not in SETTINGS_FILES:  # there /x is from the file's own directory
+                    out.extend(f"{m[1]}(/{p.parent}/{m[2]}" for r in v if isinstance(r, str) and (m := re.match(r"(\w+)\(/(?!/)(.*)", r)))
     return allow, stop, broken
 
 

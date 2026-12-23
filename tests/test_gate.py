@@ -130,6 +130,20 @@ os.symlink(A / "secret", A / "a" / "link")
 for name, allow, tool, inp, deny, ask, want, *cwd in CASES:
     got = gate(allow, tool, inp, deny, ask, cwd[0] if cwd else None)
     check(f"{name}: {want}", got == want, got)
+# ---- the user's own settings: their deny and ask count, their allow does not
+user = tmp / "home" / ".claude"
+user.mkdir(parents=True)
+for name, settings, allow, tool, inp, want in (
+        ("a deny of the user's settings", {"permissions": {"deny": ["Bash(curl *)"]}}, ["Bash(curl *)"], "Bash", {"command": "curl x"}, "nothing"),
+        ("…an ask", {"permissions": {"ask": ["Bash(curl *)"]}}, ["Bash(curl *)"], "Bash", {"command": "curl x"}, "nothing"),
+        ("…an allow is not the project's", {"permissions": {"allow": ["Bash"]}}, [], "Bash", {"command": "curl x"}, "ask"),
+        ("…its /path is from its own directory", {"permissions": {"deny": ["Edit(/plans/**)"]}}, ["Edit(//**)"], "Write", W(user / "plans/x"), "nothing"),
+        ("settings that do not parse may deny anything", None, ["Bash(ls *)"], "Bash", {"command": "ls"}, "ask")):
+    (user / "settings.json").write_text(json.dumps(settings) if settings else '{"permissions": {"deny": ["Bash(ls *)"],}}')
+    got = gate(allow, tool, inp)
+    check(f"{name}: {want}", got == want, got)
+shutil.rmtree(user)
+
 # ---- «always»: the rules stored for a command let it through the next time, and nothing else behind the same words
 os.environ.update(CLAUDE_PROJECT_DIR=str(proj), HOME=str(tmp / "home"))
 sys.argv, sys.dont_write_bytecode = ["gate"], True
