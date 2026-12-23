@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""The permission hooks' files in <consumer>/perm/, with a stub tg-send (nothing reaches Telegram): the pending file
-grows what another answerer needs once the DMs are out, an answer from elsewhere (`via`, edited `rules`) is honoured
-and shown in the DMs, a bridge-style answer works as before, <id>.done records how each request ended.
-usage: python3 tests/test_perm_files.py   (stdlib only; copies hooks/, strings.py and ccrules.py next to a fake bin/tg-send)"""
+"""The permission hooks' files in <consumer>/perm/, with a stub tg-send (nothing reaches Telegram): the request is there
+whole before the DMs leave, an answer from elsewhere (`via`, edited `rules`) is honoured and shown in the DMs, a
+bridge-style answer works as before, the first answer stands, a request whose hook is dead has expired, <id>.done records
+how each request ended; and the message with the buttons fits, and says what it leaves out.
+usage: python3 tests/test_perm_files.py   (stdlib only; copies hooks/ and the modules next to a fake bin/tg-send)"""
 import json, os, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
@@ -23,15 +24,16 @@ root = tmp / "bridge"
 (root / "bin").mkdir()
 for f in ("permission.py", "gate-permission.py"):
     shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
-for f in ("strings.py", "ccrules.py", "bashline.py"):
-    if (REPO / f).exists():
-        shutil.copy(REPO / f, root / f)
+for f in REPO.glob("*.py"):
+    shutil.copy(f, root)
 sends = tmp / "sends.log"
 stub = root / "bin" / "tg-send"
 stub.write_text(f"""#!{sys.executable}
-import sys, json
+import sys, json, glob
 args = sys.argv[1:]
-open({str(sends)!r}, "a").write(json.dumps({{"args": args, "text": sys.stdin.read()}}) + "\\n")
+doc = open(args[args.index("--document") + 1]).read() if "--document" in args else None
+there = [json.load(open(f)) for f in glob.glob({str(tmp / "consumer" / "perm")!r} + "/*.json")]
+open({str(sends)!r}, "a").write(json.dumps({{"args": args, "text": sys.stdin.read(), "doc": doc, "there": there}}) + "\\n")
 print(("edited" if "--edit" in args else "sent") + " id=7")
 """)
 stub.chmod(0o755)
@@ -67,12 +69,15 @@ def run(hook_file, arg, hook, answer=None, wait_pending=True):
             break
         time.sleep(0.05)
     if answer is not None and pid:
-        t = perm / f"{pid}.x"
-        t.write_text(json.dumps(answer))
-        t.rename(perm / f"{pid}.answer")
+        permfiles.answer(perm, pid, answer)
     out = p.stdout.read()
     p.wait(30)
     return (json.loads(out) if out.strip() else None), seen, pid
+
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(REPO))
+import permfiles  # noqa: E402
 
 
 def sent_texts():
@@ -83,10 +88,10 @@ def sent_texts():
 hook = {"tool_name": "Bash", "tool_input": {"command": "git log --oneline -3", "description": "recent commits"}, "cwd": str(proj)}
 out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "a", "by": "alice", "chat": 0, "via": "pavarotti",
                                                                "rules": ["Bash(git log --oneline *)"]})
-check("pending, once the DMs are out: tool, at, agent, what, desc, rules, kind, until",
+check("the request, whole before the DM leaves: tool, at, agent, what, desc, rules, kind, until",
       seen and seen["tool"] == "Bash" and seen["what"] == "git log --oneline -3" and seen["desc"] == "recent commits"
       and seen["rules"] == ["Bash(git log --oneline -3)"] and seen["kind"] == "dialog" and seen["agent"] == "proj"
-      and isinstance(seen["until"], int) and seen["until"] > time.time(), seen)
+      and isinstance(seen["until"], int) and seen["until"] > time.time() and sent_texts()[0]["there"] == [seen], (seen, sent_texts()[0]["there"]))
 check("only the admin was sent the DM", [s["args"][s["args"].index("--chat") + 1] for s in sent_texts() if "--edit" not in s["args"]] == ["111"])
 d = out and out["hookSpecificOutput"]["decision"]
 check("allowed, with the edited rule stored (not the hook's own)", d and d["behavior"] == "allow"
@@ -97,7 +102,8 @@ check("the DM says who, where, and the rule stored", edits and edits[-1].endswit
 done = json.loads((perm / f"{pid}.done").read_text())
 check("<id>.done: always, alice, pavarotti, the rule", done["choice"] == "a" and done["by"] == "alice" and done["where"] == "pavarotti"
       and done["rules"] == ["Bash(git log --oneline *)"], done)
-check("pending and answer gone", not (perm / f"{pid}.json").exists() and not (perm / f"{pid}.answer").exists())
+check("the request is over, its answer stays for who comes late", not (perm / f"{pid}.json").exists() and not permfiles.waiting(perm, pid)
+      and permfiles.answer(perm, pid, {"choice": "n", "by": "bob"})["by"] == "alice")
 
 # ---- a bridge-style answer, as before: no via, no rules
 sends.unlink()
@@ -176,18 +182,48 @@ check("…and the next Write of it is allowed by that rule", json.loads(out)["ho
 (consumer / ".env").write_text("TELEGRAM_PERM_WAIT=1\nTELEGRAM_LANG=en\n")
 out, seen, pid = run("permission.py", [str(consumer)], hook)
 check("no answer: the pane decides, <id>.done timeout", out is None and json.loads((perm / f"{pid}.done").read_text())["where"] == "timeout")
+check("…and a tap after that is told so, not «yes»", permfiles.answer(perm, pid, {"choice": "y", "by": "alice"}) == {"choice": None})
 (consumer / "users.json").write_text(json.dumps({"222": {"role": "publisher", "name": "bob"}}))
 before = set(perm.iterdir())
 out, seen, pid = run("permission.py", [str(consumer)], hook, wait_pending=False)
 check("no admin: nothing pending, nothing recorded", out is None and set(perm.iterdir()) == before)
 
-# ---- old outcomes go
-old = perm / "0123456789abcdef.done"
-old.write_text("{}")
-os.utime(old, (time.time() - 7200, time.time() - 7200))
+# ---- old outcomes and answers go, and a request whose hook was killed
+old = [perm / "0123456789abcdef.done", perm / "0123456789abcdef.answer"]
+for f in old:
+    f.write_text("{}")
+    os.utime(f, (time.time() - 7200, time.time() - 7200))
 (consumer / "users.json").write_text(json.dumps({"111": {"role": "admin", "name": "alice"}}))
+(consumer / ".env").write_text("TELEGRAM_PERM_WAIT=60\nTELEGRAM_LANG=en\n")
+p = subprocess.Popen([sys.executable, str(root / "hooks" / "gate-permission.py"), str(consumer)], stdin=subprocess.PIPE, env=env, text=True)
+p.stdin.write(json.dumps({"tool_name": "Bash", "tool_input": {"command": "cargo test"}, "cwd": str(proj)}))
+p.stdin.close()
+while not (killed := next((f.stem for f in perm.glob("*.json") if f.name[0] != "."), None)):
+    time.sleep(0.05)
+alive = permfiles.waiting(perm, killed)
+p.kill()
+p.wait()
+check("a hook killed while it waits: its request has expired", alive and not permfiles.waiting(perm, killed))
+os.utime(perm / f"{killed}.json", (time.time() - 7200, time.time() - 7200))
 run("permission.py", [str(consumer)], hook, {"choice": "y", "by": "alice", "chat": 111})
-check("an outcome older than an hour is swept at the next request", not old.exists())
+check("what is older than an hour is swept at the next request, that one too", not [f for f in old if f.exists()] and not (perm / f"{killed}.json").exists())
+
+# ---- what the message with the buttons shows
+units = lambda s: len(s.encode("utf-16-le")) // 2  # noqa: E731
+for name, inp, tool, must in (
+        ("a command longer than a message", {"command": "echo " + "x" * 9000 + "; rm -rf /x", "description": "d"}, "Bash", "rm -rf /x"),
+        ("a description that fills a message", {"command": "rm -rf /x", "description": "😀" * 4090 + "\nls"}, "Bash", "rm -rf /x"),
+        ("a Write", {"file_path": "/x/f", "content": "one\n" * 3000 + "last"}, "Write", "last"),
+        ("an Edit that fits", {"file_path": "/x/f", "old_string": "before", "new_string": "after"}, "Edit", "after")):
+    sends.unlink()
+    out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": tool, "tool_input": inp, "cwd": str(proj)}, {"choice": "n", "by": "a" * 60, "chat": 0})
+    said = sent_texts()
+    text, doc, edit = said[-2]["text"], said[0]["doc"], said[-1]["text"]
+    first = inp.get("command") or inp["file_path"]
+    check(f"{name}: in one message, also once it is answered, that starts with what is asked", len(said) == (3 if doc else 2) and max(units(text), units(edit)) <= 4096
+          and text.split("\n")[1][:9] == first[:9] and "--keyboard" in said[-2]["args"], (len(said), units(text), units(edit), text[:80]))
+    check("…all of it there, or in the file before it and the message says so", must in text and not doc or must in doc and "… (+" in text and "file above" in text, text[-300:])
+    check("…all of it for the other answerers", must in seen["what"])
 check("no temporary file left in perm/", not [p for p in perm.iterdir() if p.name.startswith(".")], list(perm.iterdir()))
 
 print(f"{ok}/{ok + fail}")

@@ -49,6 +49,7 @@ from telegram.ext import (
     filters,
 )
 
+import permfiles
 import strings
 from usage import CACHE_TTL, OK, OUT, SAMPLE_EVERY, Usage
 
@@ -93,7 +94,7 @@ EMITTED: deque[str] = deque(maxlen=200)  # "chat:msg" of every event sent to the
 # Claude Code's spinner line while it works: "✻ Elucidating… (14s · ↓ 804 tokens)".
 SPINNER = re.compile(r"^\s*\S\s+(.+?…)\s+\(([^·)]+)", re.M)
 # hooks/permission.py asks an admin with buttons "perm:<id>:<y|a|n>" and waits for
-# PERM_DIR/<id>.answer: the bridge writes it, the agent never sees the tap.
+# PERM_DIR/<id>.answer (permfiles.py): the bridge writes it, the agent never sees the tap.
 PERM_DIR = CONSUMER_DIR / "perm"
 PERM_DATA = re.compile(r"^perm:([0-9a-f]{16}):([yan])$")
 
@@ -1256,8 +1257,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def _on_perm(update: Update) -> None:
-    """A tap on a permission request from hooks/permission.py: the answer goes to the hook's file, the
-    message shows who decided what, and the buttons go. Only an admin decides."""
+    """A tap on a permission request from hooks/permission.py: the answer goes to the hook's file, the message shows who
+    decided what, and the buttons go. Only an admin decides, and the first of them."""
     q = update.callback_query
     pid, choice = PERM_DATA.match(q.data).groups()
     who = _username_of(update)
@@ -1265,16 +1266,18 @@ async def _on_perm(update: Update) -> None:
     if _role_of(update.effective_user.id) != "admin":
         await q.answer(T("perm.admins_only"), show_alert=True)
         return
-    pending = PERM_DIR / f"{pid}.json"
-    if not pending.exists():
-        await q.answer(T("perm.expired_alert"), show_alert=True)
-        note = T("perm.expired")
-    else:
-        tmp = PERM_DIR / f"{pid}.tmp"
-        tmp.write_text(json.dumps({"choice": choice, "by": who, "chat": q.message.chat.id if q.message else 0}))
-        tmp.rename(PERM_DIR / f"{pid}.answer")
+    mine = {"choice": choice, "by": who, "chat": q.message.chat.id if q.message else 0}
+    waiting = permfiles.waiting(PERM_DIR, pid)
+    stands = permfiles.answer(PERM_DIR, pid, mine) if waiting else permfiles.answered(PERM_DIR, pid)
+    if waiting and stands is None:
         await q.answer(T(f"perm.{choice}"))
         note = f"{T(f'perm.{choice}')} ({who})"
+    elif stands and stands.get("choice"):
+        note = T("perm.already", what=f"{T('perm.' + stands['choice'])} ({stands.get('by')})")
+        await q.answer(note, show_alert=True)
+    else:  # nobody answered it: its time is over, the pane decided, or its hook is dead
+        await q.answer(T("perm.expired_alert"), show_alert=True)
+        note = T("perm.expired")
     try:
         await q.edit_message_text(f"{q.message.text or ''}\n\n→ {note}")
     except Exception as e:

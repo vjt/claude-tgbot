@@ -31,9 +31,8 @@ root = tmp / "bridge"
 (root / "bin").mkdir()
 for f in ("permission.py", "gate-permission.py"):
     shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
-for f in ("strings.py", "ccrules.py", "bashline.py"):
-    if (REPO / f).exists():
-        shutil.copy(REPO / f, root / f)
+for f in REPO.glob("*.py"):
+    shutil.copy(f, root)
 (root / "bin" / "tg-send").write_text("#!/bin/sh\nexit 1\n")  # nothing leaves
 (root / "bin" / "tg-send").chmod(0o755)
 cons, proj, A = tmp / "consumer", tmp / "proj", tmp / "abs"

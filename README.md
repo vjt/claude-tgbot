@@ -203,7 +203,11 @@ On `UserPromptSubmit` and `Stop`, with the consumer dir as argument. When a prom
 
 A `PermissionRequest` hook: when Claude Code is about to ask for a permission, every admin gets a DM from the bot with the request and buttons ✅ yes (this once), ✅ always (also store a rule, shown in the DM, in `.claude/settings.local.json`) and ❌ no. The bridge takes the tap (only an admin's counts), writes it to `perm/<id>.answer` and marks the message with who decided what; the hook answers Claude Code, and the agent goes on with nobody at its pane. The dialog stays in the pane meanwhile and whichever answers first decides: Claude Code does not stop the hook when the pane answers, so the hook watches the pane and the DM says "decided in the pane". No tap within `TELEGRAM_PERM_WAIT` seconds, no admin, or no DM sent: the pane decides. The hook's `timeout` must outlast the wait (the template says 600).
 
-Another program running as the same user can answer too, through the same files (`permission.py`'s docstring has the format): the pending `<id>.json` carries what the DM shows and the rules «always» would store, its answer may name where it was given (the DMs then say so) and carry the «always» rules edited there, and `<id>.done` says how each request ended.
+With several admins the first answer stands: a later tap is told who decided what. A request whose hook was killed has expired.
+
+The message with the buttons always says what is asked: the whole command, the path and what is written there, the URL. What does not fit in one Telegram message goes whole in a file right before it, and the message says how much it left out. An admin who cannot be sent that file is not asked.
+
+Another program running as the same user can answer too, through the same files ([`permfiles.py`](permfiles.py) has the format): `<id>.json` carries all that is asked and the rules «always» would store, the answer may name where it was given (the DMs then say so) and carry the «always» rules edited there, and `<id>.done` says how each request ended.
 
 The stored rule is narrower than Claude Code's own suggestion: built with `gate-permission.py`'s hints (below), one per simple command of a compound one; the exact file for Read/Edit/Write/NotebookEdit (`ccrules.file_rule`: as `//abs/path`, since one slash is the project's; `Edit(…)` for a Write or a NotebookEdit, since Claude Code checks them against Edit rules and never consults a `Write(…)` one; no rule for a path holding a glob character or a parenthesis), the exact domain for WebFetch, the skill for Skill; other tools (MCP…) get Claude Code's suggestion. Behind the gate below, this hook rarely fires: the gate asks first.
 
@@ -290,7 +294,7 @@ To try the bridge in the foreground: `CLAUDE_TGBOT_CONSUMER_DIR=/path/to/consume
 
 - `bot.py`, `usage.py`, `strings.py` — the bridge, the usage report, every user-facing text (en, it).
 - `bin/tg-send` — every outbound send. `bin/*.sh` — installer helpers.
-- `hooks/` — `gate-permission.py`, `permission.py`, `turn.py`; `ccrules.py` (how a permission rule matches) and `bashline.py` (what a command line runs) for them.
+- `hooks/` — `gate-permission.py`, `permission.py`, `turn.py`; `ccrules.py` (how a permission rule matches) and `bashline.py` (what a command line runs) for them, `permfiles.py` (the files of a permission request) for them and the bridge.
 - `commands/` — `/tgbot-install`, `/tgbot-update`, `/tgbot-uninstall`.
 - `skills/start`, `skills/close` — the session's bring-up and close rituals. The installer copies them into the consumer's `.claude/skills/`, where they are the consumer's to adapt; the copy in the consumer is the one its sessions run.
 - `rc-templates/` — systemd and rc.d templates, the consumer `settings.json`.

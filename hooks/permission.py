@@ -13,15 +13,9 @@ whichever answers first decides. Claude Code does not stop the hook when the pan
 watches the pane itself: dialog gone = decided there, the DM says so. No tap within TELEGRAM_PERM_WAIT
 seconds (consumer .env, default 300), no admin, or no DM sent: the hook says nothing, the pane decides.
 
-The files in <consumer>/perm/, shared with the bridge and open to any other answerer running as the same user:
-    <id>.json     pending, while the hook waits: {tool, at} at first, then, once the DMs are out, also {agent,
-                  what, desc, rules, kind, until}: what the DM shows (the command, path, URL or input; the Bash
-                  description), the rules «always» would store, "dialog" (this hook) or "gate" (gate-permission.py),
-                  and the epoch second it waits until. Written whole (renamed into place). Gone = expired.
-    <id>.answer   the answer, {choice: y|a|n, by, chat}; another answerer adds via (where it was given, shown in the
-                  DM) and may give rules, the «always» rules edited there, used in place of these.
-    <id>.done     how it ended, written by the hook: {choice (null when the pane decided or nobody did), by, where:
-                  telegram|pane|timeout|<via>, rules, at}. Removed after an hour.
+The message with the buttons fits one Telegram message and always says what is asked; when it is too long for that, the
+whole of it goes first as a file and the message says how much it left out. The files of a request, shared with the
+bridge and open to any other answerer, are permfiles.py's.
 
 Wire it in the agent's .claude/settings.json; the timeout must outlast the wait:
     "PermissionRequest": [{"hooks": [{"type": "command", "timeout": 600,
@@ -40,12 +34,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import ccrules  # noqa: E402
+import permfiles  # noqa: E402
 import strings  # noqa: E402
 
 TG_SEND = ROOT / "bin" / "tg-send"
 POLL = 1.0
-SHOW = 1500  # characters of a command or an input shown in the DM
-DONE_KEEP = 3600  # seconds a <id>.done stays
+MESSAGE = 4096  # what Telegram takes in a message, in UTF-16 units; what is asked gets what these leave of it
+DESC, RULES, NOTE = 300, 600, 900  # the description (the agent's words), the rules, how it ended (written under it later)
 VIA = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}")  # an answer's `via`, as the DM shows it
 DIALOG = re.compile(r"Do you want to .*\?")  # Claude Code's permission dialog, at the bottom of the pane
 GONE = 3  # polls without the dialog, once seen, before the pane counts as having decided
@@ -102,51 +97,54 @@ def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_
     pid = secrets.token_hex(8)
     perm = consumer / "perm"
     perm.mkdir(mode=0o700, exist_ok=True)
-    _sweep(perm)
-    pending, answer_f = perm / f"{pid}.json", perm / f"{pid}.answer"
-    first = {"tool": hook.get("tool_name"), "at": time.time()}
-    _put(pending, first)
-    text = describe(hook, shown, t, no_always)
+    permfiles.sweep(perm)
+    deadline = time.time() + float(env.get("TELEGRAM_PERM_WAIT") or 300)
+    what, desc = _what(hook)
+    held = permfiles.ask(perm, pid, {"tool": hook.get("tool_name"), "at": time.time(), "agent": _agent(hook), "what": what, "desc": desc,
+                                     "rules": shown, "kind": "dialog" if watch_pane else "gate", "until": int(deadline)})
+    text, whole = describe(hook, shown, t, no_always)
     row = [{"text": t("perm.y"), "callback_data": f"perm:{pid}:y"}]
     if shown:
         row.append({"text": t("perm.a"), "callback_data": f"perm:{pid}:a"})
     row.append({"text": t("perm.n"), "callback_data": f"perm:{pid}:n"})
-    sent = {a: m for a in admins if (m := _send(consumer, a, text, "--keyboard", json.dumps([row])))}
-    deadline = time.time() + float(env.get("TELEGRAM_PERM_WAIT") or 300)
-    if sent and pending.exists():  # waiting now: what another answerer needs to show it (gone: tapped already)
-        what, desc = _what(hook)
-        _put(pending, {**first, "agent": _agent(hook), "what": what, "desc": desc, "rules": shown,
-                       "kind": "dialog" if watch_pane else "gate", "until": int(deadline)})
+    full = perm / f"{pid}.txt"
+    if whole:
+        full.write_text(whole, errors="replace")
+    # not without the file: nobody is asked to approve what they are not shown
+    sent = {a: m for a in admins if (not whole or _send(consumer, a, "", "--document", str(full)))
+            and (m := _send(consumer, a, text, "--keyboard", json.dumps([row])))}
+    full.unlink(missing_ok=True)
     pane = _pane(Path(os.environ.get("CLAUDE_PROJECT_DIR") or hook.get("cwd") or ".")) if watch_pane else None
     seen = gone = 0
-    while sent and not answer_f.exists() and time.time() < deadline and gone < GONE:
+    while sent and not permfiles.answered(perm, pid) and time.time() < deadline and gone < GONE:
         time.sleep(POLL)
         if pane:
             up = _dialog(pane)
             seen, gone = (1, 0) if up else (seen, gone + seen)
-    pending.unlink(missing_ok=True)  # from here a late tap is told the request has expired
+    # from here a late tap is told the request has expired; one that came in just now still counts
+    got = permfiles.answer(perm, pid, {"choice": None})
+    (perm / f"{pid}.json").unlink()
+    os.close(held)
     if not sent:
         return None, "nodm"
-    if not answer_f.exists():
+    if not got:
         why = "pane" if gone >= GONE else "timeout"
         note = t("perm.pane_decided") if why == "pane" else t("perm.no_answer", note=t(timeout_note))
-        _put(perm / f"{pid}.done", {"choice": None, "by": None, "where": why, "rules": None, "at": time.time()})
+        permfiles.done(perm, pid, {"choice": None, "by": None, "where": why, "rules": None, "at": time.time()})
         for a, m in sent.items():
             _send(consumer, a, f"{text}\n\n→ {note}", "--edit", m)
         return None, why
-    got = json.loads(answer_f.read_text())
-    answer_f.unlink()
     choice, by = got.get("choice"), got.get("by") or "?"
     via = got.get("via") if isinstance(got.get("via"), str) and VIA.fullmatch(got["via"]) else None
     rules = got.get("rules") if choice == "a" and _rules_ok(got.get("rules")) else None
     if answer is not None:
         answer.update(via=via, rules=rules)
-    _put(perm / f"{pid}.done", {"choice": choice, "by": by, "where": via or "telegram", "rules": rules or (shown if choice == "a" else None),
-                                "at": time.time()})
+    permfiles.done(perm, pid, {"choice": choice, "by": by, "where": via or "telegram", "rules": rules or (shown if choice == "a" else None),
+                               "at": time.time()})
     label = t(f"perm.{choice}") if choice in ("y", "a", "n") else "?"
     note = f"{label} ({t('perm.by_via', by=by, via=via) if via else by})"
     if rules and rules != shown:
-        note += f" · {t('perm.always_is', rules=_cut(' + '.join(rules), 600))}"
+        note += f" · {t('perm.always_is', rules=_cut(' + '.join(rules), RULES))}"
     for a, m in sent.items():
         if a != str(got.get("chat")):  # the bridge already marked the copy that was tapped
             _send(consumer, a, f"{text}\n\n→ {note}", "--edit", m)
@@ -157,23 +155,6 @@ def tell(consumer: Path, key: str, **fields) -> None:
     """A line to every admin."""
     for a in _admins(consumer / "users.json"):
         _send(consumer, a, texts(consumer)(key, **fields))
-
-
-def _put(path: Path, obj: dict) -> None:
-    """`obj` as `path`, whole: written beside it, then renamed over it."""
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False))
-    tmp.rename(path)
-
-
-def _sweep(perm: Path) -> None:
-    """The outcomes older than DONE_KEEP go."""
-    for p in perm.glob("*.done"):
-        try:
-            if time.time() - p.stat().st_mtime > DONE_KEEP:
-                p.unlink()
-        except OSError:
-            pass
 
 
 def _rules_ok(rules) -> bool:
@@ -208,13 +189,21 @@ def _gate():
     return mod
 
 
-def describe(hook: dict, shown: list[str], t, no_always: tuple[str, dict]) -> str:
-    """The DM: who asks, what, and what 'always' would store."""
-    tool = hook.get("tool_name") or "?"
+def describe(hook: dict, shown: list[str], t, no_always: tuple[str, dict]) -> tuple[str, str | None]:
+    """The DM: who asks, what, and what 'always' would store; and the whole of it when the DM leaves some out, else None."""
+    head = t("perm.asks", agent=_agent(hook), tool=hook.get("tool_name") or "?")
     what, desc = _what(hook)
-    lines = [t("perm.asks", agent=_agent(hook), tool=tool), what + (f"\n({desc})" if desc else "")]
-    lines.append(t("perm.always_is", rules=_cut(" + ".join(shown), 600)) if shown else t(no_always[0], **no_always[1]))
-    return "\n".join(lines)
+    rules = " + ".join(shown)
+    always = lambda r: t("perm.always_is", rules=r) if shown else t(no_always[0], **no_always[1])  # noqa: E731
+    lines = [f"({_cut(desc, DESC)})"] if desc else []
+    lines.append(always(_cut(rules, RULES)))
+    room = MESSAGE - NOTE - _units("\n".join([head, "", *lines]))
+    text = "\n".join([head, _cut(what, room), *lines])
+    whole = "\n".join([head, what, *([f"({desc})"] if desc else []), always(rules)])
+    if text == whole:
+        return text, None
+    note = t("perm.cut")
+    return "\n".join([head, _cut(what, room - _units(note) - 1), *lines, note]), whole
 
 
 def _agent(hook: dict) -> str:
@@ -222,16 +211,16 @@ def _agent(hook: dict) -> str:
 
 
 def _what(hook: dict) -> tuple[str, str]:
-    """What is asked, as the DM shows it: a command (and its description), a path, a URL, else the input."""
+    """What is asked, all of it: a command (and its description), a path and what is written there, a URL, else the input."""
     tool = hook.get("tool_name") or "?"
     inp = hook.get("tool_input") or {}
     if tool == "Bash":
-        return _cut(inp.get("command") or ""), inp.get("description") or ""
-    if inp.get("file_path"):
-        return inp["file_path"], ""
-    if inp.get("url"):
-        return inp["url"], ""
-    return _cut(json.dumps(inp, ensure_ascii=False)), ""
+        return inp.get("command") or "", inp.get("description") or ""
+    key = ccrules.PATH_KEY.get(tool, "url")
+    if not inp.get(key):
+        return json.dumps(inp, ensure_ascii=False, indent=1), ""
+    return "\n".join([inp[key], *(f"{k}:\n{v}" if isinstance(v, str) else f"{k}: {json.dumps(v, ensure_ascii=False)}"
+                                  for k, v in inp.items() if k != key)]), ""
 
 
 def _rule(r: dict) -> str:
@@ -246,18 +235,27 @@ def _unrule(s: str) -> dict:
     return {"toolName": s}
 
 
-def _cut(s: str, n: int = SHOW) -> str:
-    return s if len(s) <= n else s[:n] + "…"
+def _units(s: str) -> int:
+    """The length of a text as Telegram counts it."""
+    return len(s.encode("utf-16-le", "replace")) // 2
+
+
+def _cut(s: str, n: int) -> str:
+    """The text in at most `n` units; a cut says how many characters are missing."""
+    if _units(s) <= n:
+        return s
+    keep = s.encode("utf-16-le", "replace")[:2 * (n - 20)].decode("utf-16-le", "ignore")
+    return f"{keep}… (+{len(s) - len(keep)})"
 
 
 def _send(consumer: Path, chat: str, text: str, *extra: str) -> str | None:
     """The message id of what tg-send sent or edited, None if nothing left."""
     try:
         r = subprocess.run([sys.executable, str(TG_SEND), "--env", str(consumer / ".env"), "--chat", chat, *extra],
-                           input=text, text=True, capture_output=True, timeout=30)
+                           input=text.encode(errors="replace"), capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    ids = [ln.split("=", 1)[1] for ln in r.stdout.split() if ln.startswith("id=")]
+    ids = [ln.split("=", 1)[1] for ln in r.stdout.decode().split() if ln.startswith("id=")]
     return ids[-1] if ids else None
 
 

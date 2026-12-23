@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""bot.py's own handlers, as main() registers them, fed with made-up updates; Telegram is a stub (no network, no token).
+usage: <venv with requirements.txt>/bin/python tests/test_bridge.py"""
+import asyncio
+import contextlib
+import fcntl
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+ok = fail = 0
+
+
+def check(name, cond, extra=""):
+    global ok, fail
+    ok += bool(cond)
+    fail += not cond
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{'' if cond else '  ' + str(extra)}", flush=True)
+
+
+W = Path(tempfile.mkdtemp(prefix="tgbot-bridge-"))
+os.environ["CLAUDE_TGBOT_CONSUMER_DIR"] = str(W)
+(W / ".env").write_text(f"TELEGRAM_BOT_TOKEN=1:FAKE\nTELEGRAM_CLEAR_CMD=touch {W}/cleared\nTELEGRAM_LANG=en\n")
+USERS = {"1": {"role": "admin", "name": "alice"}, "2": {"role": "admin", "name": "bob"}, "3": {"role": "viewer", "name": "carol"}}
+(W / "users.json").write_text(json.dumps(USERS))
+(W / "chats.json").write_text(json.dumps({"-100": "group"}))
+PERM = W / "perm"
+PERM.mkdir()
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(REPO))
+import bot  # noqa: E402
+from telegram import Update  # noqa: E402
+from telegram.ext import Application  # noqa: E402
+from telegram.request import BaseRequest  # noqa: E402
+
+G = {"id": -100, "type": "supergroup", "title": "group"}
+
+
+class Net(BaseRequest):
+    """The Bot API: every call noted, getFile answered after `slow` seconds."""
+    calls, slow = [], 0
+    read_timeout = 5
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **k):
+        m, p = url.rsplit("/", 1)[-1], request_data.parameters if request_data else {}
+        Net.calls.append((m, p))
+        if url.startswith("http://files/"):
+            return 200, url.encode()
+        r = {"message_id": 5000, "date": 1, "chat": {"id": 1, "type": "private"}}
+        if m == "getMe":
+            r = {"id": 999, "is_bot": True, "first_name": "b", "username": "agentbot"}
+        elif m == "getFile":
+            await asyncio.sleep(Net.slow)
+            r = {"file_id": "f", "file_unique_id": "u", "file_path": f"http://files/{p.get('file_id')}"}
+        elif m == "answerCallbackQuery":
+            r = True
+        return 200, json.dumps({"ok": True, "result": r}).encode()
+
+
+def person(uid, name=None):
+    return {"id": uid, "is_bot": False, "first_name": name or USERS.get(str(uid), {}).get("name", "x"),
+            **({} if name else {"username": USERS.get(str(uid), {}).get("name", "x")})}
+
+
+seq = 0
+
+
+def upd(kind="message", uid=1, name=None, **m):
+    global seq
+    seq += 1
+    return {"update_id": seq, kind: {"message_id": 100 + seq, "date": int(time.time()), "chat": {"id": uid, "type": "private"}, "from": person(uid, name), **m}}
+
+
+def cmd(text):
+    return {"text": text, "entities": [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]}
+
+
+def tap(uid, data):
+    global seq
+    seq += 1
+    return {"update_id": seq, "callback_query": {"id": str(seq), "from": person(uid), "chat_instance": "1", "data": data,
+            "message": {"message_id": 7, "date": 1, "chat": {"id": uid, "type": "private"}, "text": "req"}}}
+
+
+def said(method="answerCallbackQuery"):
+    """What the last such call said."""
+    return next((p.get("text") for m, p in reversed(Net.calls) if m == method), None)
+
+
+def ask(pid, held=True):
+    """A request as a hook writes it. -> its descriptor, or None for one whose hook is dead."""
+    f = open(PERM / f"{pid}.json", "w")
+    f.write("{}")
+    f.flush()
+    if held:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+    f.close()
+
+
+async def permissions(feed):
+    f = ask("00112233445566aa")
+    await feed(tap(3, "perm:00112233445566aa:y"))
+    check("a viewer's tap answers nothing", not (PERM / "00112233445566aa.answer").exists())
+    await feed(tap(1, "perm:00112233445566aa:n"))
+    first = json.loads((PERM / "00112233445566aa.answer").read_text())
+    check("the first admin's no is the answer", first == {"choice": "n", "by": "alice", "chat": 1} and said() == "❌ no", (first, said()))
+    await feed(tap(2, "perm:00112233445566aa:y"))
+    check("another admin's yes after it: told it is decided, the no stands", json.loads((PERM / "00112233445566aa.answer").read_text()) == first
+          and said() == "already decided: ❌ no (alice)" and "already decided" in said("editMessageText"), said())
+    f.close()
+    (PERM / "00112233445566aa.json").unlink()
+    await feed(tap(2, "perm:00112233445566aa:y"))
+    check("…and when the request is over too", said() == "already decided: ❌ no (alice)", said())
+    ask("00112233445566bb", held=False)
+    await feed(tap(1, "perm:00112233445566bb:y"))
+    check("a request whose hook is dead: expired, no answer written", not (PERM / "00112233445566bb.answer").exists() and "expired" in said(), said())
+    (PERM / "00112233445566cc.answer").write_text('{"choice": null}')
+    await feed(tap(1, "perm:00112233445566cc:y"))
+    check("one its hook closed: expired", "expired" in said(), said())
+
+
+async def main():
+    built = {}
+
+    class App(Application):
+        __slots__ = ()
+
+        def run_polling(self, **k):
+            built.update(k)
+
+    class Builder:
+        def __getattr__(self, name):
+            return lambda *a: self
+
+        def build(self):
+            return app
+
+    app = bot.ApplicationBuilder().application_class(App).token("1:FAKE").request(Net()).get_updates_request(Net()).build()
+    bot.ApplicationBuilder = Builder
+    with contextlib.redirect_stderr(io.StringIO()):
+        bot.main()
+    await app.initialize()
+
+    async def feed(d):
+        """The events an update gives."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await app.process_update(Update.de_json(d, app.bot))
+        return out.getvalue()
+
+    for part in PARTS:
+        await part(feed)
+
+
+PARTS = [permissions]
+asyncio.run(main())
+print(f"{ok}/{ok + fail}")
+shutil.rmtree(W)
+sys.exit(1 if fail else 0)
