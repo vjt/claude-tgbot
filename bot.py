@@ -198,17 +198,43 @@ def _save(path: Path, data: dict) -> None:
     tmp.rename(path)
 
 
-USERS = {k: v for k, v in _load(USERS_FILE).items() if v.get("role") in ROLES}
-CHATS = _load(CHATS_FILE)
+_GOOD: dict[Path, dict] = {}
+
+
+def _table(path: Path) -> dict:
+    """One of the two files as it is now: read at each use, so what the operator writes there counts at once. While it does
+    not parse (half edited), as it last did."""
+    try:
+        _GOOD[path] = _load(path)
+    except (ValueError, AttributeError) as e:
+        log("*", f"{path.name}: {e}: going on with the last good one")
+    return _GOOD.get(path, {})
+
+
+def _users() -> dict:
+    return {k: v for k, v in _table(USERS_FILE).items() if isinstance(v, dict) and v.get("role") in ROLES}
+
+
+def _chats() -> dict:
+    return _table(CHATS_FILE)
+
+
+def _set(path: Path, key: int, value) -> None:
+    """Change one entry (None drops it) in the file as it is now; one that does not parse is not written over."""
+    data = _load(path)
+    data.pop(key, None) if value is None else data.update({key: value})
+    _save(path, data)
+
+
 ASKED: set[int] = set()  # unknown users whose access request went to the admins, once per run
 
 
 def _role_of(user_id: int) -> str:
-    return USERS.get(user_id, {}).get("role", "none")
+    return _users().get(user_id, {}).get("role", "none")
 
 
 def _admins() -> list[int]:
-    return [uid for uid, u in USERS.items() if u["role"] == "admin"]
+    return [uid for uid, u in _users().items() if u["role"] == "admin"]
 
 
 # Telegram caps a text message at 4096 chars, so this bound never truncates a
@@ -301,9 +327,10 @@ def _authorize(update: Update) -> tuple[bool, str]:
     c = update.effective_chat
     if not u or not c:
         return False, "no-user-or-chat"
-    if u.id not in USERS:
+    users = _users()
+    if u.id not in users:
         return False, "user-not-allowed"
-    if c.id not in CHATS and c.id not in USERS:
+    if c.id not in _chats() and c.id not in users:
         return False, "chat-not-allowed"
     if _addressed_only(c.id) and not _addressed(update):
         return False, "not-addressed"
@@ -316,7 +343,7 @@ def _chat_title(v) -> str:
 
 
 def _addressed_only(cid: int) -> bool:
-    v = CHATS.get(cid)
+    v = _chats().get(cid)
     return isinstance(v, dict) and bool(v.get("addressed_only"))
 
 
@@ -384,7 +411,7 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text(
             T("start.denied", uid=uid, cid=cid)
         )
-        if c.type == "private" and uid not in USERS and uid not in ASKED:
+        if c.type == "private" and role == "none" and uid not in ASKED:
             await _ask_access(context.bot, u)
 
 
@@ -843,17 +870,18 @@ async def on_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _chats_view(bot_username: str) -> tuple[str, InlineKeyboardMarkup | None]:
-    if not CHATS:
+    chats = _chats()
+    if not chats:
         return T("chats.none", bot=bot_username), None
     text = "\n".join([T("chats.head")]
                      + [f"• {_chat_title(v)} ({cid})" + (T("chats.addressed_mark") if _addressed_only(cid) else "")
-                        for cid, v in CHATS.items()])
+                        for cid, v in chats.items()])
     # Per group: drop it, and switch between everything and only what is meant for the bot (addressed_only).
     return text, InlineKeyboardMarkup(
         [[InlineKeyboardButton(T("chats.drop", title=_chat_title(v)), callback_data=f"chats:rm:{cid}"),
           InlineKeyboardButton(T("chats.to_all" if _addressed_only(cid) else "chats.to_addressed"),
                                callback_data=f"chats:addr:{cid}")]
-         for cid, v in CHATS.items()])
+         for cid, v in chats.items()])
 
 
 async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -868,13 +896,12 @@ async def on_allow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if "@" not in (m.text or "").split(" ", 1)[0]:
         await m.reply_text(T("allow.by_name", bot=context.bot.username))
         return
-    known = c.id in CHATS
+    known = _chats().get(c.id)
     title = c.title or str(c.id)
     # A second /allow refreshes the title and keeps addressed_only (set on disk).
-    CHATS[c.id] = {**CHATS[c.id], "title": title} if isinstance(CHATS.get(c.id), dict) else title
-    _save(CHATS_FILE, CHATS)
+    _set(CHATS_FILE, c.id, {**known, "title": title} if isinstance(known, dict) else title)
     log("*", f"ALLOW chat={c.id} title={title!r} by={_username_of(update)}")
-    await m.reply_text(T("allow.already" if known else "allow.ok"))
+    await m.reply_text(T("allow.ok" if known is None else "allow.already"))
 
 
 async def on_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -899,22 +926,20 @@ async def _on_chats(update: Update) -> None:
         return
     action, cid = CHATS_DATA.match(q.data).groups()
     cid = int(cid)
+    v = _chats().get(cid)
     if action == "addr":
-        v = CHATS.get(cid)
         if v is None:
             await q.answer(T("chats.already_dropped"))
         else:
             title, on = _chat_title(v), not _addressed_only(cid)
             # Back to the plain title when off: chats.json stays as it was for groups that never used it.
-            CHATS[cid] = {"title": title, "addressed_only": True} if on else title
-            _save(CHATS_FILE, CHATS)
+            _set(CHATS_FILE, cid, {"title": title, "addressed_only": True} if on else title)
             log("*", f"CHAT chat={cid} title={title!r} addressed_only={on} by={_username_of(update)}")
             await q.answer(T("chats.now_addressed" if on else "chats.now_all", title=title))
     else:
-        v = CHATS.pop(cid, None)
         title = None if v is None else _chat_title(v)
         if title is not None:
-            _save(CHATS_FILE, CHATS)
+            _set(CHATS_FILE, cid, None)
             log("*", f"DISALLOW chat={cid} title={title!r} by={_username_of(update)}")
         await q.answer(T("chats.dropped", title=title) if title is not None else T("chats.already_dropped"))
     text, kb = _chats_view(update.get_bot().username)
@@ -932,7 +957,7 @@ def _users_view() -> tuple[str, InlineKeyboardMarkup | None]:
     Admins are listed without buttons: they change only on disk."""
     lines = [T("users.head")]
     rows = []
-    for uid, u in sorted(USERS.items(), key=lambda kv: (ROLES.index(kv[1]["role"]), kv[1].get("name", ""))):
+    for uid, u in sorted(_users().items(), key=lambda kv: (ROLES.index(kv[1]["role"]), kv[1].get("name", ""))):
         name = u.get("name") or str(uid)
         lines.append(f"{ROLE_ICON[u['role']]} {name} — {u['role']} ({uid})")
         if u["role"] != "admin":
@@ -965,24 +990,19 @@ async def _on_users(update: Update) -> None:
         return
     source, action, uid = USERS_DATA.match(q.data).groups()
     uid = int(uid)
-    if _role_of(uid) == "admin":
+    by, name = _username_of(update), _users().get(uid, {}).get("name")
+    if action != "rm" and not name:
+        try:
+            ch = await update.get_bot().get_chat(uid)
+            name = ch.full_name or ch.username or str(uid)
+        except Exception:
+            name = str(uid)
+    role = _role_of(uid)
+    if role == "admin":
         await q.answer(T("users.admin_on_disk"), show_alert=True)
         return
-    by = _username_of(update)
-    if action == "rm":
-        gone = USERS.pop(uid, None)
-        note = T("users.out") if gone else T("no")
-    else:
-        name = USERS.get(uid, {}).get("name")
-        if not name:
-            try:
-                ch = await update.get_bot().get_chat(uid)
-                name = ch.full_name or ch.username or str(uid)
-            except Exception:
-                name = str(uid)
-        USERS[uid] = {"role": action, "name": name}
-        note = f"{ROLE_ICON[action]} {action}"
-    _save(USERS_FILE, USERS)
+    _set(USERS_FILE, uid, None if action == "rm" else {"role": action, "name": name})
+    note = f"{ROLE_ICON[action]} {action}" if action != "rm" else T("no") if role == "none" else T("users.out")
     log("*", f"USERS {action} user_id={uid} by={by} from={source}")
     await q.answer(note)
     try:

@@ -80,7 +80,7 @@ Users and groups are never in `.env`: a leftover `TELEGRAM_*_IDS` key there is i
 
 Hard boundary at the bridge, not in the LLM. An update reaches the agent only if its sender is in `users.json` **and** its chat is a group in `chats.json` or the DM of a user in `users.json`. Everything else is dropped: one `DENIED` line in `bot.log`, nothing on stdout, no reply, so a group the bot sits in costs the agent nothing.
 
-- **admin** — full access, gets the permission DMs, manages everyone else. Written **only by hand** in `users.json`: the bridge never makes, changes or drops an admin.
+- **admin** — full access, gets the permission DMs, manages everyone else. Written **only by hand** in `users.json`, where a change counts at once, no restart: the bridge never makes, changes or drops an admin.
 - **publisher** — talks to the agent (messages, files, commands), no permission DMs.
 - **viewer** — reaches the agent with **no authority**: events arrive tagged `role=viewer` and the agent must not act on them. A policy role, not a security boundary: it relies on the agent honouring the tag.
 

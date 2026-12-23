@@ -132,6 +132,30 @@ async def permissions(feed):
     check("one its hook closed: expired", "expired" in said(), said())
 
 
+async def users_and_chats(feed):
+    """What is in the files counts, not what was there at the start."""
+    f = W / "users.json"
+    now = {**USERS, "4": {"role": "admin", "name": "dave"}}
+    del now["2"]
+    f.write_text(json.dumps(now))
+    await feed(tap(2, "users:publisher:3"))
+    check("an admin taken out of the file decides nothing any more", json.loads(f.read_text()) == now and said() == "not authorized", said())
+    await feed(tap(4, "users:publisher:3"))
+    got = json.loads(f.read_text())
+    check("one put in decides at once; the tap changes its own entry and nothing else", got == {**now, "3": {"role": "publisher", "name": "carol"}}, got)
+    await feed(tap(1, "users:rm:4"))
+    check("no tap changes an admin", json.loads(f.read_text()) == got)
+    f.write_text('{"1": ')
+    out = await feed(upd(text="hello"))
+    check("a file half written: the last good one counts", "MSG 1 " in out, out)
+    f.write_text(json.dumps(USERS))
+    c = W / "chats.json"
+    c.write_text(json.dumps({"-100": "group", "-200": "by hand"}))
+    await feed(tap(1, "chats:addr:-100"))
+    check("a group written by hand stays at a tap on another", json.loads(c.read_text()) == {"-100": {"title": "group", "addressed_only": True}, "-200": "by hand"}, c.read_text())
+    c.write_text(json.dumps({"-100": "group"}))
+
+
 async def main():
     built = {}
 
@@ -165,7 +189,7 @@ async def main():
         await part(feed)
 
 
-PARTS = [permissions]
+PARTS = [permissions, users_and_chats]
 asyncio.run(main())
 print(f"{ok}/{ok + fail}")
 shutil.rmtree(W)

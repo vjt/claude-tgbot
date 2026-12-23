@@ -71,7 +71,7 @@ Two files in the **consumer dir**, never `.env` (a leftover `TELEGRAM_*_IDS` key
 - `chats.json` — `{"<chat_id>": "<title>"}`: an admin's `/allow@bot` in the group, the buttons of `/chats` in private.
   - `{"<chat_id>": {"title": "…", "addressed_only": true}}` (the 🔕/🔔 button of `/chats` switches it): only what names the bot (`@bot`, a mention), replies to it, or is a `/command@bot` gets through; the rest is a `SKIP` line in `bot.log`. For a group where the bot must be admin — Telegram's privacy mode delivers no `@mention` to a non-admin bot, and every message to an admin one — while people talk among themselves. Off again = back to the plain title.
 
-Both are read at start and written only by the bridge (atomic rename); the hooks read the admins from `users.json`. A private chat has `chat_id == user_id`, so an allowed user's DM passes without being listed; groups only from `chats.json`. Everything else is dropped (a `DENIED` line in `bot.log`, nothing on stdout, no reply). This is the only trust boundary — do not move it into the agent.
+Both are read again at each use, so an edit by hand counts at once (while the file does not parse, the last good one does); the bridge changes one entry at a time, on the file as it is then (atomic rename). The hooks read the admins from `users.json`. A private chat has `chat_id == user_id`, so an allowed user's DM passes without being listed; groups only from `chats.json`. Everything else is dropped (a `DENIED` line in `bot.log`, nothing on stdout, no reply). This is the only trust boundary — do not move it into the agent.
 
 **The viewer boundary is agent-side by design.** The bridge cannot distinguish "read the room" from "do this for me" — only the agent can. Bridge stays transport; policy stays in the agent.
 
