@@ -182,12 +182,7 @@ def always(hook: dict) -> list[dict]:
     inp = hook.get("tool_input") or {}
     if tool == "Bash" and inp.get("command"):
         gate = _gate()
-        cmd = inp["command"]
-        segs = gate.split_command(cmd)
-        if segs is None:  # the lexer cannot follow it: only the exact string
-            return [{"toolName": "Bash", "ruleContent": cmd}]
-        texts = [p[0] for p in map(gate._simple, segs) if p and p[0]]
-        return [{"toolName": "Bash", "ruleContent": r} for r in dict.fromkeys(map(gate.bash_hint, texts))]
+        return [_unrule(r) for r in gate.hints(tool, inp, gate.bash_missing([], inp["command"], hook.get("cwd")))]
     if tool == "WebFetch" and inp.get("url"):
         from urllib.parse import urlparse
         host = urlparse(inp["url"]).hostname

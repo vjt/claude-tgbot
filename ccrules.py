@@ -245,10 +245,15 @@ def _glob(pat):
     return "".join(out)
 
 
+ANY = "\ue000"  # a character no rule holds: only a wildcard covers it
+
+
 def path_covers(content, path, ctx):
     """Whether the path rule `content` (of a Read or an Edit rule) covers `path`. ctx: {cwd, project, home}."""
-    if not isinstance(path, str) or not os.path.isabs(path) or "\n" in path:
+    if not isinstance(path, str) or not os.path.isabs(path):
         return None
+    if "\n" in path:  # not measured: whether a wildcard covers it; nothing else can
+        return None if path_covers(content, path.replace("\n", ANY), ctx) is not False else False
     if content.startswith("//"):
         root, pat, anywhere = "/", content[2:], False
     elif content.startswith("~/"):
@@ -284,8 +289,10 @@ def _covers(rx, anywhere, root, path):
 
 def _bash_covers(content, text):
     """Whether the Bash rule `content` covers the command `text` (one simple command, or a whole command line)."""
-    if "\\" in content or "\n" in text:
+    if "\\" in content:
         return None
+    if "\n" in text:  # not measured: whether a wildcard covers it, or a space; nothing else can
+        return None if any(_bash_covers(content, text.replace("\n", c)) is not False for c in (" ", ANY)) else False
     if content.endswith(":*"):
         p = content[:-2]
         if "*" in p:

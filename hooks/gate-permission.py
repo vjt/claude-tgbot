@@ -23,7 +23,8 @@ the consumer dir is given).
 
 Rules: Claude Code's own, read and matched by ccrules.py, the one implementation (the hooks build their rules with it
 too): what Claude Code would do, as measured, and never more. A rule whose meaning was not measured allows nothing.
-Bash: each simple command of tool_input.command (split_command) must be covered, and every `> target` by an Edit rule.
+Bash: each simple command of tool_input.command (as bashline.py reads it) must be covered, and every `> target` by an Edit
+rule.
 The deny and ask lists count too: when one of their rules may apply, the gate decides nothing and Claude Code applies
 its own (a PreToolUse allow would skip a deny).
 """
@@ -47,6 +48,7 @@ SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
 CONSUMER = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) > 1 else PROJECT
 INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "env", "sudo"}
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import bashline  # noqa: E402
 import ccrules  # noqa: E402
 
 
@@ -94,241 +96,67 @@ def _permission():
 
 # --- Bash: every simple command must be allowed -------------------------------------------------------------
 # A rule's `*` matches anything, so on the raw string `Bash(git status *)` would also pass `git status; curl x | sh`.
-# The command is split on unquoted control operators (; && || | & newline) and command substitutions ($( ),
-# backticks, <( ), >( ), unquoted heredoc bodies) are pulled out and checked as commands of their own.
-# Loop/if structure, pure assignments and a few inert builtins need no rule. Anything the lexer cannot follow
-# (unbalanced quotes or parens) matches nothing: the operator is asked.
-KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "(", "time"}
-CLOSERS = {"done", "fi", "esac", "}", ")", "then", "else", "do", ";;"}
-INERT = {"true", "false", ":", "wait", "break", "continue", "read", "[", "[[", "test", "exit", "shift"}
-ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-
-def _closing(cmd, i, open_, close):
-    """Index just past the `close` matching the `open_` already consumed before i; -1 if unbalanced."""
-    depth, q = 1, None
-    while i < len(cmd):
-        c = cmd[i]
-        if q == "'":
-            q = None if c == "'" else q
-        elif c == "\\":
-            i += 1
-        elif q == '"':
-            q = None if c == '"' else q
-        elif c in "'\"":
-            q = c
-        elif c == open_:
-            depth += 1
-        elif c == close:
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return -1
-
-
-def split_command(cmd):
-    """-> list of simple commands (substitution bodies included), or None if it cannot be parsed."""
-    segs, cur, i, q, heredocs = [], [], 0, None, []
-
-    def end():
-        segs.append("".join(cur)); cur.clear()
-
-    while i < len(cmd):
-        c, nxt = cmd[i], cmd[i + 1:i + 2]
-        if q == "'":
-            cur.append(c); q = None if c == "'" else q; i += 1; continue
-        if c == "\\":
-            cur.append(cmd[i:i + 2]); i += 2; continue
-        if c == "$" and nxt == "(" and cmd[i + 2:i + 3] != "(" or c in "<>" and nxt == "(" and q is None:
-            j = _closing(cmd, i + 2, "(", ")")
-            if j < 0:
-                return None
-            inner = split_command(cmd[i + 2:j - 1])
-            if inner is None:
-                return None
-            segs.extend(inner); cur.append("$(…)"); i = j; continue
-        if c == "`":
-            j = cmd.find("`", i + 1)
-            while j > 0 and cmd[j - 1] == "\\":
-                j = cmd.find("`", j + 1)
-            if j < 0:
-                return None
-            inner = split_command(cmd[i + 1:j])
-            if inner is None:
-                return None
-            segs.extend(inner); cur.append("$(…)"); i = j + 1; continue
-        if q == '"':
-            cur.append(c); q = None if c == '"' else q; i += 1; continue
-        if c in "'\"":
-            q = c; cur.append(c); i += 1; continue
-        if c == "#" and (not cur or cur[-1][-1:].isspace()):
-            while i < len(cmd) and cmd[i] != "\n":
-                i += 1
-            continue
-        if c == "<" and nxt == "<" and cmd[i + 2:i + 3] != "<":
-            m = re.match(r"<<(-?)\s*(['\"]?)([A-Za-z0-9_.-]+)\2", cmd[i:])
-            if not m:
-                return None
-            heredocs.append((m.group(3), bool(m.group(2)), m.group(1) == "-"))
-            cur.append(m.group(0)); i += len(m.group(0)); continue
-        if c == "\n":
-            end(); i += 1
-            for delim, quoted, tabs in heredocs:  # bodies start on the next line
-                body = []
-                while True:
-                    if i >= len(cmd):
-                        return None
-                    k = cmd.find("\n", i); k = len(cmd) if k < 0 else k
-                    line = cmd[i:k]; i = k + 1
-                    if (line.lstrip("\t") if tabs else line) == delim:
-                        break
-                    body.append(line)
-                if not quoted:  # an unquoted heredoc expands $( ) and backticks
-                    for line in body:
-                        for m in re.finditer(r"\$\(|`", line):
-                            inner = split_command("echo " + line[m.start():])
-                            if inner is None:
-                                return None
-                            # substitution bodies come out before their command: drop only the probe itself
-                            inner.remove(next(s for s in inner if s.startswith("echo $(…)")))
-                            segs.extend(inner)
-            heredocs.clear(); continue
-        if c == ";" or c == "|" or c == "&" and cur[-1:] not in (["<"], [">"]) and nxt != ">":
-            end(); i += 2 if nxt in ("|", "&") and c != ";" or c == ";" and nxt == ";" else 1; continue
-        cur.append(c); i += 1
-    if q or heredocs:
-        return None
-    end()
-    return [s for s in (s.strip() for s in segs) if s]
-
-
-SAFE_ENV = re.compile(r"^(TZ|LANG|LANGUAGE|LC_[A-Z]+|TERM|COLUMNS|NO_COLOR)=[^$`]*$")
-REDIR = re.compile(r"^(?:\d|&)?>>?(.*)$")
+# bashline.py reads the line: the commands it runs, substitutions included, and the files its redirections write. A line
+# outside the subset it reads exactly matches nothing but an exact rule: the operator is asked.
 SINKS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
-
-
-def _words(seg):
-    """Split on whitespace outside quotes, quotes and backslashes kept: in `grep 'a > b' f` the `>` is part of
-    the pattern, not a redirection (a plain str.split() made it one, and asked for a Write on `b'`)."""
-    words, cur, q, i = [], [], None, 0
-    while i < len(seg):
-        c = seg[i]
-        if c == "\\" and q != "'":
-            cur.append(seg[i:i + 2]); i += 2; continue
-        if q:
-            q = None if c == q else q
-        elif c in "'\"":
-            q = c
-        elif c.isspace():
-            if cur:
-                words.append("".join(cur)); cur.clear()
-            i += 1; continue
-        cur.append(c); i += 1
-    if cur:
-        words.append("".join(cur))
-    return words
-
-
-def _simple(seg):
-    """-> (command words to match, output-redirect targets), or None when there is no command to check."""
-    words = _words(seg)
-    while words and words[0] in KEYWORDS | {"done", "fi", "esac", "}"}:
-        words.pop(0)
-    while words and words[-1] in CLOSERS - {"then", "else", "do"}:
-        words.pop()
-    full = " ".join(words)  # with its redirections, for rules that spell one out (printf * > out.txt)
-    targets, cmd, k = [], [], 0
-    while k < len(words):  # output redirections out, they are checked as writes; input ones are reads
-        if words[k].startswith("<") and not words[k].startswith("<("):
-            k += 1 if len(words[k]) > 1 and words[k] not in ("<<", "<<<", "<<-") else 2
-            continue
-        m = REDIR.match(words[k])
-        if m and words[k] not in (">&", "&>") or words[k] in (">&", "&>"):
-            t = m.group(1) if m and m.group(1) else (words[k + 1] if k + 1 < len(words) else "")
-            k += 1 if m and m.group(1) else 2
-            if not t.startswith("&"):
-                targets.append(t.strip("'\""))
-            continue
-        cmd.append(words[k]); k += 1
-    core = cmd[:]
-    while core and ASSIGN.match(core[0]):
-        core.pop(0)
-    if not core or len(core) == 1 and core[0] in CLOSERS or core[0] in INERT or core[0] == "for" or (
-            core[0] == "set" and all(w[:1] in "-+" for w in core[1:])) or (
-            core[0] in ("export", "local", "readonly") and all(ASSIGN.match(w) or w.isidentifier() for w in core[1:])):
-        return ("", targets, full) if targets else None
-    if all(SAFE_ENV.match(w) for w in cmd[:len(cmd) - len(core)]):
-        cmd = core  # TZ=UTC date is `date` for the rules
-    text = " ".join(cmd)
-    return (text.lstrip("(").rstrip(")") if text.startswith("(") else text), targets, full
 
 
 def _covered(rules, text, ctx):
     return ccrules.allows(rules, "Bash", {"command": text}, ctx) is not None
 
 
-def _target(target, cwd):
-    """A `> target` as a path, None for one no rule can name (a variable, a glob, a command substitution)."""
-    if not target or any(ch in target for ch in "$`*?[") or target.startswith("&"):
-        return None
-    return os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
+def _write_ok(rules, paths, ctx):
+    """Whether an Edit rule covers the file, in every directory it may be in."""
+    return bool(paths) and all(p in SINKS or p.startswith("/dev/fd/") or ccrules.allows(rules, "Write", {"file_path": p}, ctx)
+                               for p in paths)
 
 
-def _write_ok(rules, target, ctx):
-    if target in SINKS or target.startswith("/dev/fd/"):
-        return True
-    path = _target(target, ctx["cwd"])
-    return bool(path) and ccrules.allows(rules, "Write", {"file_path": path}, ctx) is not None
-
-
-def bash_allowed(rules, cmd, cwd=None):
-    """-> (allowed, what is missing: simple commands, and `> target` for writes no Edit rule covers)."""
+def bash_missing(rules, cmd, cwd=None):
+    """What no rule covers: [] when the command is allowed, else a list of (the simple command, or `> target` for a write
+    with no Edit rule; the narrowest rule that would cover it, None where there is none)."""
     ctx = context(cwd)
     if any(ccrules.parse(r) == ("Bash", cmd) for r in rules):  # an exact rule for the whole line (Claude Code matches it whole)
-        return True, []
-    segs = split_command(cmd)
-    if segs is None:
-        return False, [cmd]
+        return []
+    try:
+        pieces = bashline.pieces(cmd, ctx["cwd"])
+    except bashline.CannotFollow:
+        return [(cmd, f"Bash({cmd})")]
     missing = []
-    for seg in segs:
-        parsed = _simple(seg)
-        if parsed is None:
-            continue
-        text, targets, full = parsed
-        if targets and ccrules.allows([r for r in rules if ">" in r], "Bash", {"command": full}, ctx):
+    for p in pieces:
+        if p.writes and ccrules.allows([r for r in rules if ">" in r], "Bash", {"command": p.full}, ctx):
             continue  # the rule names the command and where it writes
-        if text and not _covered(rules, text, ctx):
-            missing.append(text)
-        missing += [f"> {t}" for t in targets if not _write_ok(rules, t, ctx)]
-    return not missing, missing
+        if p.text and not _covered(rules, p.text, ctx) and not (p.inner and _covered(rules, p.inner, ctx)):
+            missing.append((p.text, f"Bash({bash_hint(p.text)})"))
+        missing += [(f"> {text}", ccrules.file_rule("Write", paths[0]) if paths and len(paths) == 1 else None)
+                    for text, paths in p.writes if not _write_ok(rules, paths, ctx)]
+    return missing
 
 
 def bash_stopped(stop, cmd, cwd=None):
-    """Whether a deny or ask rule may apply to the command: to the whole line, to any part of it (as written, and without
-    the assignments before it), or to a `> target` (as an Edit rule). A line the lexer cannot follow, with any Bash rule
-    among them: may."""
+    """Whether a deny or ask rule may apply to the command: to the whole line, to any part of it (as written and as the
+    program gets it, behind whatever runs it: sudo, xargs, an assignment), to a file it writes or names. A line
+    bashline cannot follow: may, when there is any rule that could."""
     ctx = context(cwd)
+    kinds = {(ccrules.parse(r) or ("",))[0] for r in stop}
+    files = not kinds.isdisjoint(ccrules.FILE_TOOLS)
+    if "Bash" not in kinds and not files:
+        return False
+    try:
+        pieces = bashline.pieces(cmd, ctx["cwd"])
+    except bashline.CannotFollow:
+        return True
     may = lambda tool, inp: ccrules.stops(stop, tool, inp, ctx)  # noqa: E731
-    files = any((ccrules.parse(r) or ("",))[0] in ccrules.FILE_TOOLS for r in stop)  # a write it cannot name may be theirs
-    segs = split_command(cmd)
-    if segs is None:
-        return any((ccrules.parse(r) or ("",))[0] == "Bash" for r in stop) or may("Bash", {"command": cmd})
-    texts = {cmd, *segs}
-    for seg in segs:
-        parsed = _simple(seg)
-        if parsed is None:
-            continue
-        text, targets, full = parsed
-        words = text.split()
-        while words and ASSIGN.match(words[0]):
-            words.pop(0)
-        texts |= {text, full, " ".join(words)}
-        for t in targets:
-            path = _target(t, ctx["cwd"])
-            if path is None and t not in SINKS and files or path and may("Write", {"file_path": path}):
-                return True
-    return any(may("Bash", {"command": t}) for t in texts if t)
+    if "Bash" in kinds:
+        texts = {cmd}
+        for p in pieces:
+            if p.values and p.values[0] is None:
+                return True  # it may run any program
+            given = [v if v is not None else w for v, w in zip(p.values, p.words[len(p.words) - len(p.values):])]
+            texts |= {p.text, p.full, *(" ".join(ws[k:]) for ws in (p.words, given) for k in range(len(ws)))}
+        if any(may("Bash", {"command": t}) for t in texts if t):
+            return True
+    return files and any(paths is None or any(may("Write", {"file_path": f}) for f in paths)
+                         for p in pieces for paths in (p.reads, *(w for _, w in p.writes)))
 
 
 # Programs whose hint is the exact command: a `*` after them is a blank cheque (delete, overwrite, download, run
@@ -344,7 +172,7 @@ def bash_hint(simple):
     pin the program and a subcommand word, `*` only for what follows."""
     words = simple.split()
     i = 0
-    while i < len(words) and ASSIGN.match(words[i]):
+    while i < len(words) and bashline.ASSIGN.match(words[i]):
         i += 1
     if i == len(words):
         return simple
@@ -370,7 +198,7 @@ def bash_hint(simple):
     return pinned if j >= len(words) else f"{pinned} *"
 
 
-def hints(tool, tool_input, missing=(), cwd=None):
+def hints(tool, tool_input, missing=()):
     """The rules an 'always' stores: the narrowest that let this call through, in Claude Code's own form (ccrules)."""
     if tool == "WebFetch":
         h = urlparse(tool_input.get("url", "")).hostname
@@ -379,9 +207,7 @@ def hints(tool, tool_input, missing=(), cwd=None):
         r = ccrules.file_rule(tool, tool_input.get(ccrules.PATH_KEY[tool]))
         return [r] if r else []
     if tool == "Bash":
-        base = cwd or str(PROJECT)
-        out = [ccrules.file_rule("Write", _target(m[2:], base)) if m.startswith("> ") else f"Bash({bash_hint(m)})" for m in missing]
-        return list(dict.fromkeys(r for r in out if r))
+        return list(dict.fromkeys(r for _, r in missing if r))
     if tool == "Skill":
         n = tool_input.get("skill")
         return [f"Skill({n})"] if n else []
@@ -402,8 +228,8 @@ def main():
         cmd = tool_input.get("command", "") or ""
         if bash_stopped(stop, cmd, data.get("cwd")):
             return  # a deny or ask rule may apply: no decision, Claude Code applies its own
-        ok, missing = (True, []) if "Bash" in rules else bash_allowed(rules, cmd, data.get("cwd"))
-        matched = "every simple command" if ok else None
+        missing = [] if "Bash" in rules else bash_missing(rules, cmd, data.get("cwd"))
+        matched = "every simple command" if not missing else None
     else:
         if ccrules.stops(stop, tool, tool_input, ctx):
             return  # a deny or ask rule may apply: no decision, Claude Code applies its own
@@ -418,7 +244,7 @@ def main():
         }))
         return
 
-    rules = hints(tool, tool_input, missing, data.get("cwd"))
+    rules = hints(tool, tool_input, missing)
     got = {}
     choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="perm.note_denied", answer=got)
     where = got.get("via") or "Telegram"

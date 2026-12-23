@@ -3,7 +3,7 @@
 rules, a consumer with no admin (so what it does not allow it hands to the pane: "ask"), nothing sent. allow / ask /
 nothing (a deny or ask rule may apply: Claude Code decides by its own rules). Rules in Claude Code's form are honoured
 as Claude Code honours them, and only so; deny rules are not passed over.
-usage: python3 tests/test_gate.py   (stdlib only; copies hooks/, strings.py and ccrules.py beside a stub bin/tg-send)"""
+usage: python3 tests/test_gate.py   (stdlib only; copies hooks/ and the modules they load beside a stub bin/tg-send)"""
 import json
 import os
 import shutil
@@ -29,7 +29,7 @@ root = tmp / "bridge"
 (root / "bin").mkdir()
 for f in ("permission.py", "gate-permission.py"):
     shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
-for f in ("strings.py", "ccrules.py"):
+for f in ("strings.py", "ccrules.py", "bashline.py"):
     if (REPO / f).exists():
         shutil.copy(REPO / f, root / f)
 (root / "bin" / "tg-send").write_text("#!/bin/sh\nexit 1\n")  # nothing leaves
@@ -51,6 +51,7 @@ def gate(allow, tool, inp, deny=(), ask=(), cwd=None):
 
 
 W = lambda p: {"file_path": str(p)}  # noqa: E731
+T = f"touch {A}/other/f"
 CASES = [
     # Claude Code's form, honoured
     ("Edit(//…/a/**) allows a Write in it", [f"Edit(/{A}/a/**)"], "Write", W(A / "a/x.txt"), (), (), "allow"),
@@ -91,6 +92,31 @@ CASES = [
     ("…not into another directory", ["Bash(echo *)", f"Edit(/{A}/out/**)"], "Bash", {"command": f"echo x > {A}/other/f"}, (), (), "ask"),
     ("an exact rule for the whole line", ["Bash(echo a && echo b)"], "Bash", {"command": "echo a && echo b"}, (), (), "allow"),
     ("TZ= before a command", ["Bash(date *)"], "Bash", {"command": "TZ=UTC date +%s"}, (), (), "allow"),
+    # a line is read as bash reads it, or not at all: nothing in it runs without a rule for it
+    ("an operand of [[ ]] that bash evaluates", [], "Bash", {"command": f"[[ 'a[$({T})]' -eq 0 ]]"}, (), (), "ask"),
+    ("a name of test -v that bash evaluates", [], "Bash", {"command": f"test -v 'a[$({T})]'"}, (), (), "ask"),
+    ("a name of read that bash evaluates", [], "Bash", {"command": f"read 'a[$({T})]' <<< x"}, (), (), "ask"),
+    ("a value that arithmetic evaluates", [], "Bash", {"command": f"x='a[$({T})]'; [[ $x -eq 0 ]]"}, (), (), "ask"),
+    ("a command after $'…'", ["Bash(echo *)"], "Bash", {"command": f"echo $'\\'' ; {T} #'"}, (), (), "ask"),
+    ("a subshell in $( ), not arithmetic", ["Bash(echo *)"], "Bash", {"command": f"echo $(({T}) )"}, (), (), "ask"),
+    ("a redirection glued to a word", ["Bash(echo *)"], "Bash", {"command": f"echo x>{A}/other/f"}, (), (), "ask"),
+    ("a redirection with >&", ["Bash(echo *)"], "Bash", {"command": f"echo x >&{A}/other/f"}, (), (), "ask"),
+    ("a heredoc delimiter partly in quotes", ["Bash(cat *)"], "Bash", {"command": f'cat <<E"OF"\nEOF\n{T}\nE'}, (), (), "ask"),
+    ("a shift that looks like a heredoc", ["Bash(echo *)"], "Bash", {"command": f"X=1; echo $((1<<X))\n{T}\nX"}, (), (), "ask"),
+    ("an export the next command reads", ["Bash(git diff *)"], "Bash", {"command": f"export GIT_EXTERNAL_DIFF='{T}'; git diff"}, (), (), "ask"),
+    ("an assignment of a name already exported", ["Bash(git diff *)"], "Bash", {"command": "PATH=/x; git diff"}, (), (), "ask"),
+    ("a write after a cd is where the cd leads", ["Bash(cd *)", "Bash(echo *)", f"Edit(/{proj}/**)"], "Bash", {"command": f"cd {A}/other && echo x > f"}, (), (), "ask"),
+    ("…allowed where both directories are", ["Bash(cd *)", "Bash(echo *)", f"Edit(/{proj}/**)"], "Bash", {"command": "cd sub && echo x > f"}, (), (), "allow"),
+    ("…and seen by a deny", ["Bash"], "Bash", {"command": f"cd {A}/secret && echo x > trust"}, [f"Edit(/{A}/secret/**)"], (), "nothing"),
+    ("a command in the body of a function", ["Bash(echo *)"], "Bash", {"command": f"f() {{ {T}; }}; f; echo x"}, (), (), "ask"),
+    # what a script needs around its commands asks nothing by itself
+    ("variables, tests, loops and arithmetic of the line's own", ["Bash(echo *)", "Bash(ls *)"], "Bash",
+     {"command": 'n=0; D=sub; for f in a b; do [ -f "$D/$f" ] && n=$((n+1)); if [[ $n -gt 1 ]]; then echo "$n"; fi; done; ls "$D" 2>/dev/null | while read -r l; do echo "$l"; done'}, (), (), "allow"),
+    ("a heredoc in quotes is text", ["Bash(cat)"], "Bash", {"command": f"cat <<'EOF'\n$({T})\nEOF"}, (), (), "allow"),
+    ("…without quotes its $( ) runs", ["Bash(cat)"], "Bash", {"command": f"cat <<EOF\n$({T})\nEOF"}, (), (), "ask"),
+    ("a rule covers a command behind timeout", ["Bash(git log *)"], "Bash", {"command": "timeout 9 nice -n 5 git log -3"}, (), (), "allow"),
+    ("…not behind what is no plain wrapper", ["Bash(git log *)"], "Bash", {"command": "xargs git log"}, (), (), "ask"),
+    ("a deny in the middle of a long text it does not match", ["Bash"], "Bash", {"command": "git commit -m 'one\ntwo'"}, ["Bash(curl *)"], (), "allow"),
     # other tools
     ("a bare tool", ["Monitor"], "Monitor", {}, (), (), "allow"),
     ("an mcp tool by name", ["mcp__srv__a"], "mcp__srv__a", {}, (), (), "allow"),

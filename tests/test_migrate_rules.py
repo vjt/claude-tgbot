@@ -59,7 +59,7 @@ root = tmp / "bridge"
 (root / "bin").mkdir()
 for f in ("permission.py", "gate-permission.py"):
     shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
-for f in ("strings.py", "ccrules.py"):
+for f in ("strings.py", "ccrules.py", "bashline.py"):
     shutil.copy(REPO / f, root / f)
 (root / "bin" / "tg-send").write_text("#!/bin/sh\nexit 1\n")
 (root / "bin" / "tg-send").chmod(0o755)

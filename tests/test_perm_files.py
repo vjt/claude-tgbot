@@ -23,7 +23,7 @@ root = tmp / "bridge"
 (root / "bin").mkdir()
 for f in ("permission.py", "gate-permission.py"):
     shutil.copy(REPO / "hooks" / f, root / "hooks" / f)
-for f in ("strings.py", "ccrules.py"):
+for f in ("strings.py", "ccrules.py", "bashline.py"):
     if (REPO / f).exists():
         shutil.copy(REPO / f, root / f)
 sends = tmp / "sends.log"
