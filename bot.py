@@ -276,7 +276,7 @@ def _username_of(update: Update) -> str:
 def _tail(update: Update) -> str:
     """Common trailing fields for emitted events: user + role, and for a reply the message it answers:
     reply_to=<msg_id> reply_from=<username> reply_text=<json, the quoted part if any, at most 200 chars>;
-    for a forward who wrote it: fwd_from=<username> fwd_id=<user or chat id | hidden>.
+    for a forward who wrote it: fwd_from=<username> fwd_id=<user or chat id | hidden>; edited=1 for an edit.
     Without them the agent cannot tell which of its messages a reply is about."""
     u = update.effective_user
     role = _role_of(u.id) if u else "none"
@@ -299,7 +299,7 @@ def _tail(update: Update) -> str:
             tail += f" fwd_from={chat.username or _one_line(chat.title)} fwd_id={chat.id}"
         else:
             tail += f" fwd_from={_one_line(getattr(fo, 'sender_user_name', '?'))} fwd_id=hidden"
-    return tail
+    return tail + " edited=1" if update.edited_message else tail
 
 
 def _one_line(s: str | None) -> str:
@@ -1096,7 +1096,7 @@ async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _deny(update, "MSG")
         return
     m = update.effective_message
-    if not m:
+    if not m or m.location and update.edited_message:  # a live location moves by edits
         return
     att = m.effective_attachment
     kind = type(att).__name__ if att else ",".join(sorted({k for k, v in m.to_dict().items() if v} - _BASE_FIELDS)) or "empty"
@@ -1419,23 +1419,26 @@ def main() -> int:
     log("*", f"bot api: {BOT_API_URL or 'cloud'} (max file {MAX_FILE_BYTES // (1024*1024)} MB)")
     app = builder.build()
 
-    app.add_handler(CommandHandler("start", on_start))
+    # A command is one its sender types now: a forward says what somebody else wrote, an edit what was asked
+    # before. Both reach the agent as text (MSG), marked, and never as an order to the bridge.
+    typed = filters.UpdateType.MESSAGE & ~filters.FORWARDED
+    app.add_handler(CommandHandler("start", on_start, typed))
     if USAGE:
-        app.add_handler(CommandHandler(USAGE_CMD, on_usage))
-    app.add_handler(CommandHandler("stop", on_stop))
+        app.add_handler(CommandHandler(USAGE_CMD, on_usage, typed))
+    app.add_handler(CommandHandler("stop", on_stop, typed))
     if CLEAR_CMD:
-        app.add_handler(CommandHandler("clear", on_clear))
+        app.add_handler(CommandHandler("clear", on_clear, typed))
     if MODELS:
-        app.add_handler(CommandHandler("model", on_model))
-    app.add_handler(CommandHandler("status", on_status))
-    app.add_handler(CommandHandler("allow", on_allow))
-    app.add_handler(CommandHandler("chats", on_chats))
-    app.add_handler(CommandHandler("users", on_users))
-    app.add_handler(MessageHandler(filters.COMMAND, on_any_command))
+        app.add_handler(CommandHandler("model", on_model, typed))
+    app.add_handler(CommandHandler("status", on_status, typed))
+    app.add_handler(CommandHandler("allow", on_allow, typed))
+    app.add_handler(CommandHandler("chats", on_chats, typed))
+    app.add_handler(CommandHandler("users", on_users, typed))
+    app.add_handler(MessageHandler(filters.COMMAND & typed, on_any_command))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.VIDEO_NOTE, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(filters.TEXT, on_message))
     app.add_handler(MessageHandler(filters.ALL, on_other))  # last: only what nothing above took
     app.add_handler(CallbackQueryHandler(on_callback))
 

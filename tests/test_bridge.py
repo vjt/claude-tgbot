@@ -56,14 +56,14 @@ class Net(BaseRequest):
     async def do_request(self, url, method, request_data=None, **k):
         m, p = url.rsplit("/", 1)[-1], request_data.parameters if request_data else {}
         Net.calls.append((m, p))
-        if url.startswith("http://files/"):
-            return 200, url.encode()
+        if "/file/" in url:
+            return 200, m.encode()
         r = {"message_id": 5000, "date": 1, "chat": {"id": 1, "type": "private"}}
         if m == "getMe":
             r = {"id": 999, "is_bot": True, "first_name": "b", "username": "agentbot"}
         elif m == "getFile":
             await asyncio.sleep(Net.slow)
-            r = {"file_id": "f", "file_unique_id": "u", "file_path": f"http://files/{p.get('file_id')}"}
+            r = {"file_id": "f", "file_unique_id": "u", "file_path": f"documents/{p.get('file_id')}"}
         elif m == "answerCallbackQuery":
             r = True
         return 200, json.dumps({"ok": True, "result": r}).encode()
@@ -156,8 +156,28 @@ async def users_and_chats(feed):
     c.write_text(json.dumps({"-100": "group"}))
 
 
+async def orders(feed):
+    """A command is what its sender types now."""
+    await feed(upd(**cmd("/clear")))
+    check("/clear from an admin runs", (W / "cleared").exists())
+    (W / "cleared").unlink(missing_ok=True)
+    fwd = {"forward_origin": {"type": "user", "date": 1, "sender_user": person(666, "Eve")}}
+    out = await feed(upd(**cmd("/clear please"), **fwd))
+    check("a forwarded one does not: it is text, marked", not (W / "cleared").exists() and out.startswith("MSG 1 ") and ' fwd_from=Eve fwd_id=666' in out, out)
+    out = await feed(upd("edited_message", **cmd("/clear")))
+    check("nor an edited one", not (W / "cleared").exists() and out.startswith("MSG 1 ") and out.endswith(" edited=1\n"), out)
+    out = await feed(upd(**cmd("/draft now"), **fwd)) + await feed(upd(**cmd("/draft now")))
+    check("the agent's own commands the same", [x.split()[0] for x in out.splitlines()] == ["MSG", "COMMAND"], out)
+    n = {"id": -300, "type": "supergroup", "title": "new"}
+    await feed(upd(**{**cmd("/allow@agentbot"), "chat": n}, **fwd))
+    check("a forwarded /allow opens no group", "-300" not in json.loads((W / "chats.json").read_text()))
+    here = {"latitude": 1.0, "longitude": 2.0, "live_period": 900}
+    out = await feed(upd(location=here)), await feed(upd("edited_message", location=here))
+    check("a live location: one event, not one for each move", out[0].startswith("MSG 1 ") and out[1] == "", out)
+
+
 async def main():
-    built = {}
+    built, events = {}, []
 
     class App(Application):
         __slots__ = ()
@@ -176,20 +196,22 @@ async def main():
     bot.ApplicationBuilder = Builder
     with contextlib.redirect_stderr(io.StringIO()):
         bot.main()
+    bot.print = lambda line, **k: events.append(line + "\n")  # stdout, where emit() writes
     await app.initialize()
+    await app.start()
 
     async def feed(d):
         """The events an update gives."""
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            await app.process_update(Update.de_json(d, app.bot))
-        return out.getvalue()
+        n = len(events)
+        await app.process_update(Update.de_json(d, app.bot))
+        return "".join(events[n:])
 
     for part in PARTS:
         await part(feed)
+    await app.stop()
 
 
-PARTS = [permissions, users_and_chats]
+PARTS = [permissions, users_and_chats, orders]
 asyncio.run(main())
 print(f"{ok}/{ok + fail}")
 shutil.rmtree(W)
