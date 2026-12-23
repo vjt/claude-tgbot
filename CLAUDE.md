@@ -93,7 +93,7 @@ Both are read again at each use, so an edit by hand counts at once (while the fi
 
 Consumers reach the hooks through symlinks in `.claude/hooks/` (made by `install-consumer.sh`) or by absolute path. Their **command lines are an interface**: `gate-permission.py [consumer]`, `permission.py <consumer>`, `turn.py <consumer>`, `turn.py --seen <consumer>`; running consumers call them that way. Every hook resolves its own location with `Path(__file__).resolve()` to find `bin/tg-send` and `strings.py`; `gate-permission.py`'s fallback project dir walks up the unresolved path, so a symlinked hook still reports the consumer.
 
-A hook is live in every consumer the moment it is saved: edit a copy, test it, then `mv` it in.
+A hook is live in every consumer at its next call, and it loads the modules beside it: work on a copy of the checkout, test it there, then exchange the two folders in one step (`mv --exchange -T <copy> <checkout>`, coreutils 9.5), so no call finds half of a change.
 
 ## Watchdog
 
@@ -101,7 +101,7 @@ Not here: a long-lived session runs [claude-watchdog](https://github.com/vjt/cla
 
 ## Deployment
 
-Per consumer, a bridge unit, named by `bin/unit-name.sh` (`claude-tgbot-<name>.service`; FreeBSD `claude_tgbot_<name>`), rendered from `rc-templates/` by `bin/install-systemd.sh` / `bin/install-freebsd.sh`. Hand-written units work too and are never touched by the scripts: the bridge needs only `CLAUDE_TGBOT_CONSUMER_DIR` and stdout appended to `<consumer>/bot.stdout.log`. Restart after changing `bot.py`, `usage.py` or `strings.py`; the hooks and `tg-send` need no restart.
+Per consumer, a bridge unit, named by `bin/unit-name.sh` (`claude-tgbot-<name>.service`; FreeBSD `claude_tgbot_<name>`), rendered from `rc-templates/` by `bin/install-systemd.sh` / `bin/install-freebsd.sh`. Hand-written units work too and are never touched by the scripts: the bridge needs only `CLAUDE_TGBOT_CONSUMER_DIR` and stdout appended to `<consumer>/bot.stdout.log`. Restart after changing `bot.py`, `usage.py`, `strings.py` or `permfiles.py`; the hooks and `tg-send` need no restart.
 
 Pending updates: the bridge starts with `drop_pending_updates=True`, so what arrived while it was down is **lost**, unless the consumer sets `TELEGRAM_KEEP_PENDING=1` (Telegram keeps updates 24 h). An agent bridging people should set it.
 
