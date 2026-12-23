@@ -1110,11 +1110,12 @@ async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _after_event(update)
 
 
-async def _download_to_inbox(file_id: str, suggested_name: str, bot) -> Path:
+async def _download_to_inbox(file_id: str, suggested_name: str, bot, m) -> Path:
+    """The file of message `m`, under a name that is that message's: two people may send the same name in one second."""
     INBOX.mkdir(exist_ok=True)
     ts = int(time.time())
     safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in suggested_name) or "blob"
-    dest = INBOX / f"{ts}_{safe}"
+    dest = INBOX / f"{ts}_{m.chat.id}_{m.message_id}_{safe}"
     if not LOCAL_MODE:
         f = await bot.get_file(file_id)
         await f.download_to_drive(custom_path=str(dest))
@@ -1143,7 +1144,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     try:
         name = getattr(doc, "file_name", None) or (f"video_{doc.file_unique_id}.mp4" if doc is not m.document else "doc.bin")
-        path = await _download_to_inbox(doc.file_id, name, context.bot)
+        path = await _download_to_inbox(doc.file_id, name, context.bot, m)
     except Exception as e:
         emit("ERROR", "document-download", repr(e))
         return
@@ -1167,7 +1168,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         emit("ERROR", "photo-too-big", f"size={photo.file_size}")
         return
     try:
-        path = await _download_to_inbox(photo.file_id, f"photo_{photo.file_unique_id}.jpg", context.bot)
+        path = await _download_to_inbox(photo.file_id, f"photo_{photo.file_unique_id}.jpg", context.bot, m)
     except Exception as e:
         emit("ERROR", "photo-download", repr(e))
         return
@@ -1196,7 +1197,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     name = getattr(media, "file_name", None) or f"voice_{media.file_unique_id}.oga"
     try:
-        path = await _download_to_inbox(media.file_id, name, context.bot)
+        path = await _download_to_inbox(media.file_id, name, context.bot, m)
     except Exception as e:
         emit("ERROR", "voice-download", repr(e))
         return
@@ -1435,9 +1436,10 @@ def main() -> int:
     app.add_handler(CommandHandler("chats", on_chats, typed))
     app.add_handler(CommandHandler("users", on_users, typed))
     app.add_handler(MessageHandler(filters.COMMAND & typed, on_any_command))
-    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.VIDEO_NOTE, on_document))
-    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
+    # block=False: a download may take minutes, and taps and /stop must not wait behind it.
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.VIDEO_NOTE, on_document, block=False))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo, block=False))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice, block=False))
     app.add_handler(MessageHandler(filters.TEXT, on_message))
     app.add_handler(MessageHandler(filters.ALL, on_other))  # last: only what nothing above took
     app.add_handler(CallbackQueryHandler(on_callback))

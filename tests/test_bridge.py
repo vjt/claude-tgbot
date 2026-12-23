@@ -196,6 +196,25 @@ async def names(feed):
     check("a long text arrives whole", json.dumps(text) in out, out[-60:])
 
 
+async def files(feed):
+    doc = lambda f: {"document": {"file_id": f, "file_unique_id": f, "file_name": "deploy.sh", "file_size": 9}}  # noqa: E731
+    out = [await feed(upd(uid=u, **doc(f))) for u, f in ((1, "mine"), (3, "theirs"))]
+    await until(lambda: len(list((W / "inbox").iterdir())) == 2)
+    check("two files of one name in one second stay two", sorted(p.read_bytes() for p in (W / "inbox").iterdir()) == [b"mine", b"theirs"], out)
+    Net.slow, t = 1.5, time.time()
+    await feed(upd(uid=3, **doc("slow")))
+    out = await feed(upd(text="hi"))
+    check("a download holds nothing else up", time.time() - t < 1 and out.startswith("MSG "), time.time() - t)
+    Net.slow = 0
+
+
+async def until(cond):
+    """Up to 5 s, for what a handler does in a task of its own."""
+    t = time.time()
+    while not cond() and time.time() - t < 5:
+        await asyncio.sleep(0.05)
+
+
 async def main():
     built, events = {}, []
 
@@ -231,7 +250,7 @@ async def main():
     await app.stop()
 
 
-PARTS = [permissions, users_and_chats, orders, names]
+PARTS = [permissions, users_and_chats, orders, names, files]
 asyncio.run(main())
 print(f"{ok}/{ok + fail}")
 shutil.rmtree(W)

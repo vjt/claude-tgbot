@@ -183,7 +183,7 @@ Text comes on stdin, so newlines and shell metacharacters need no escaping. File
 
 ### File uploads
 
-Documents, photos, voice notes and audio are downloaded into `<consumer>/inbox/<unix_ts>_<safe_name>` before the event is emitted, so the agent reads the file at the reported path. Over 20 MB they are rejected with a reply: that cap belongs to the cloud Bot API.
+Documents, photos, voice notes and audio are downloaded into `<consumer>/inbox/<unix_ts>_<chat_id>_<msg_id>_<safe_name>` before the event is emitted, so the agent reads the file at the reported path. A slow download holds nothing else up: what is sent after it may reach the agent first. Over 20 MB they are rejected with a reply: that cap belongs to the cloud Bot API.
 
 To lift it to 2000 MB, run a [local Bot API server](https://github.com/tdlib/telegram-bot-api) with `--local` and set `TELEGRAM_BOT_API_URL` in the consumer `.env`. In local mode `getFile` returns an absolute path on the server's filesystem, so the server's `--dir` must be reachable at the same path from the bridge (which moves each file out of it): in a container, bind-mount it 1:1 and run it as the bridge's user. Before the first start, release the bot from the cloud once with `bin/botapi-logout-cloud.sh <consumer>/.env`; after that the cloud refuses the bot for 10 minutes. For example, with Docker:
 
