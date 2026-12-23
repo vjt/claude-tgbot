@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -165,6 +166,39 @@ for cmd, want, other in ALWAYS:
 for cmd in NEVER:
     got = G.hints("Bash", {"command": cmd}, G.bash_missing([], cmd, str(proj)))
     check(f"no always on {cmd!r}", got == [], got)
+
+# ---- storing them: nothing that is in the file is lost
+local = proj / ".claude" / "settings.local.json"
+local.write_text('{"permissions": {"deny": ["Read(//k)"]}, "env": {"é": "1"}}')
+local.chmod(0o600)
+two = [threading.Thread(target=lambda n=n: [G.store([f"Bash(t{n} {i})"]) for i in range(25)]) for n in (1, 2)]
+for t in two:
+    t.start()
+for t in two:
+    t.join()
+got = json.loads(local.read_text())
+check("two writers at once: every rule of both, the rest as it was", len(got["permissions"]["allow"]) == 50 and got["permissions"]["deny"] == ["Read(//k)"]
+      and got["env"] == {"é": "1"} and local.stat().st_mode & 0o777 == 0o600, len(got["permissions"]["allow"]))
+
+
+def meanwhile(old):
+    """A writer that takes no lock comes in after the first read."""
+    if b"other" not in old:
+        local.write_text('{"other": 1}')
+    return json.dumps({**json.loads(old), "mine": 1})
+
+
+G.ccrules.rewrite(local, meanwhile)
+check("another program wrote it meanwhile: both changes", json.loads(local.read_text()) == {"other": 1, "mine": 1}, local.read_text())
+for name, text in (("a comma too many", '{"permissions": {"deny": ["Read(//k)"],}}'), ("a list", "[]"), ("a permissions that is none", '{"permissions": []}')):
+    local.write_text(text)
+    check(f"{name}: said, nothing written", G.store(["Bash(x)"]) and local.read_text() == text, local.read_text())
+local.unlink()
+local.symlink_to(tmp / "elsewhere.json")
+check("a link: said, nothing written", G.store(["Bash(x)"]) and not (tmp / "elsewhere.json").exists())
+local.unlink()
+check("no file: one with the rule", G.store(["Bash(x)"]) is None and json.loads(local.read_text()) == {"permissions": {"allow": ["Bash(x)"]}})
+check("no temporary file left", os.listdir(proj / ".claude") == ["settings.local.json"], os.listdir(proj / ".claude"))
 print(f"{ok}/{ok + fail}")
 shutil.rmtree(tmp)
 sys.exit(1 if fail else 0)

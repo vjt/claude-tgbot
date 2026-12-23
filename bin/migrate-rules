@@ -12,7 +12,7 @@ in allow, deny and ask, of .claude/settings.json and .claude/settings.local.json
 
     migrate-rules <project>            what it would change, nothing written
     migrate-rules <project> --write    written: each file changed is kept as <file>.pre-migrate-<UTC time>, then
-                                       replaced at once (a temporary file renamed over it)
+                                       replaced at once (ccrules.rewrite)
 
 Every rule with one slash is taken for the old gate's absolute path: check the list before --write, a rule meant for the
 project (Edit(/src/**)) has to be left out by hand.
@@ -76,31 +76,30 @@ def main():
     write = len(sys.argv) == 3
     for f in ("settings.json", "settings.local.json"):
         path = Path(sys.argv[1]) / ".claude" / f
-        try:
-            text = path.read_text()
-            cfg = json.loads(text)
-        except FileNotFoundError:
-            continue
-        except ValueError as e:
-            print(f"{path}: not JSON ({e}), left as it is")
-            continue
-        new, changes = migrate(cfg)
-        print(f"{path}: {len(changes)} change{'s' if len(changes) != 1 else ''}")
-        for k, old, n in changes:
-            print(f"  {k:5} {old}  →  {n or '(dropped: written twice)'}")
-        for k in LISTS:
-            left = [r for r in (new.get("permissions") or {}).get(k) or [] if isinstance(r, str) and convert(r) is None]
-            for r in left:
-                print(f"  {k:5} {r}  LEFT: a parenthesis or a backslash in its path, rewrite it by hand")
-        if write and changes:
+
+        def change(old):
+            new, changes = migrate(json.loads(old))
+            print(f"{path}: {len(changes)} change{'s' if len(changes) != 1 else ''}")
+            for k, rule, n in changes:
+                print(f"  {k:5} {rule}  →  {n or '(dropped: written twice)'}")
+            for k in LISTS:
+                left = [r for r in (new.get("permissions") or {}).get(k) or [] if isinstance(r, str) and convert(r) is None]
+                for r in left:
+                    print(f"  {k:5} {r}  LEFT: a parenthesis or a backslash in its path, rewrite it by hand")
+            if not (write and changes):
+                return None
             keep = path.with_name(f"{path.name}.pre-migrate-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
-            keep.write_text(text)
+            keep.write_bytes(old)
             os.chmod(keep, path.stat().st_mode & 0o777)
-            tmp = path.with_name(f".{path.name}.migrate")
-            tmp.write_text(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
-            os.chmod(tmp, path.stat().st_mode & 0o777)
-            os.replace(tmp, path)
-            print(f"  written; the old one kept as {keep.name}")
+            print(f"  the old one kept as {keep.name}")
+            return json.dumps(new, indent=2, ensure_ascii=False) + "\n"
+
+        if not path.exists():
+            continue
+        try:
+            ccrules.rewrite(path, change)
+        except (OSError, ValueError) as e:
+            print(f"{path}: {e}: left as it is")
     if not write:
         print("nothing written (--write to write)")
 

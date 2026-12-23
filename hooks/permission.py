@@ -87,12 +87,13 @@ def texts(consumer: Path):
 
 
 def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_note: str,
-        answer: dict | None = None) -> tuple[str | None, str]:
+        answer: dict | None = None, no_always: tuple[str, dict] = ("perm.no_always", {})) -> tuple[str | None, str]:
     """DM every admin the request with the buttons and wait for a tap: ("y" | "a" | "n", who) or (None, why)
     with why "nodm" (no admin, or nothing left), "pane" (decided in the pane) or "timeout". timeout_note is
     the strings.py key of what a timeout means. Shared with gate-permission.py, which has no dialog to
     watch: watch_pane=False. `answer`, a dict when given, gets the answer's checked extras: `via` (answered
-    elsewhere than Telegram) and `rules` (the «always» rules, edited there)."""
+    elsewhere than Telegram) and `rules` (the «always» rules, edited there). no_always: the strings.py key, and its
+    fields, of why there is no rule to store, when `shown` is empty."""
     env = _env(consumer / ".env")
     t = texts(consumer)
     admins = _admins(consumer / "users.json")
@@ -105,7 +106,7 @@ def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_
     pending, answer_f = perm / f"{pid}.json", perm / f"{pid}.answer"
     first = {"tool": hook.get("tool_name"), "at": time.time()}
     _put(pending, first)
-    text = describe(hook, shown, t)
+    text = describe(hook, shown, t, no_always)
     row = [{"text": t("perm.y"), "callback_data": f"perm:{pid}:y"}]
     if shown:
         row.append({"text": t("perm.a"), "callback_data": f"perm:{pid}:a"})
@@ -150,6 +151,12 @@ def ask(consumer: Path, hook: dict, shown: list[str], watch_pane: bool, timeout_
         if a != str(got.get("chat")):  # the bridge already marked the copy that was tapped
             _send(consumer, a, f"{text}\n\n→ {note}", "--edit", m)
     return choice, by
+
+
+def tell(consumer: Path, key: str, **fields) -> None:
+    """A line to every admin."""
+    for a in _admins(consumer / "users.json"):
+        _send(consumer, a, texts(consumer)(key, **fields))
 
 
 def _put(path: Path, obj: dict) -> None:
@@ -201,12 +208,12 @@ def _gate():
     return mod
 
 
-def describe(hook: dict, shown: list[str], t) -> str:
+def describe(hook: dict, shown: list[str], t, no_always: tuple[str, dict]) -> str:
     """The DM: who asks, what, and what 'always' would store."""
     tool = hook.get("tool_name") or "?"
     what, desc = _what(hook)
     lines = [t("perm.asks", agent=_agent(hook), tool=tool), what + (f"\n({desc})" if desc else "")]
-    lines.append(t("perm.always_is", rules=_cut(" + ".join(shown), 600)) if shown else t("perm.no_always"))
+    lines.append(t("perm.always_is", rules=_cut(" + ".join(shown), 600)) if shown else t(no_always[0], **no_always[1]))
     return "\n".join(lines)
 
 

@@ -1,5 +1,6 @@
 """ccrules — Claude Code's permission rules, its grammar and how they match: the one implementation the gate
-(hooks/gate-permission.py) matches with and the hooks build rules with (hooks/permission.py always(), the gate's hints).
+(hooks/gate-permission.py) matches with and the hooks build rules with (hooks/permission.py always(), the gate's hints);
+and how a file that holds them is written (rewrite()).
 Stdlib only: the hooks load it by path.
 
 Grammar: Claude Code's own validator (read in 2.1.333; rule by rule the same verdict as its /status on 41 rules).
@@ -7,8 +8,10 @@ Matching: what Claude Code does, as measured on 2.1.337 (tests/test_ccrules.py l
 construct whose meaning was not measured matches nothing, so the gate asks instead of allowing. Asking where Claude
 Code would allow costs a tap; allowing where it would ask is the hole.
 """
+import fcntl
 import os
 import re
+import tempfile
 from urllib.parse import urlparse
 
 FILE_TOOLS = ("Read", "Write", "Edit", "Glob", "NotebookRead", "NotebookEdit", "Cd")
@@ -418,3 +421,37 @@ def file_rule(tool, path):
             or path.endswith(" ") or os.path.normpath(path)[1:2] in ("#", "!"):
         return None
     return f"{FAMILY[tool]}(/{os.path.normpath(path)})"
+
+
+# ---- writing
+def rewrite(path, change):
+    """Replace a settings file, a Path: change(its bytes, None when there is none) gives the new text, or None to leave it.
+    On the file as it is now, whole or not at all, one writer at a time: every program of ours that writes it holds an
+    flock on its directory (a lock on the file would be on the one the rename replaces). Claude Code writes it too and
+    takes no lock: when the file changed meanwhile, again from the new one. Raises OSError; ValueError for a link, and
+    whatever `change` raises: nothing written."""
+    lock = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            if path.is_symlink():
+                raise ValueError(f"{path.name} is a link")
+            old = path.read_bytes() if path.exists() else None
+            text = change(old)
+            if text is None:
+                return
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fchmod(fd, 0o644 if old is None else path.stat().st_mode & 0o777)
+                    os.fsync(fd)
+                if (path.read_bytes() if path.exists() else None) == old:
+                    os.replace(tmp, path)
+                    return
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+    finally:
+        os.close(lock)

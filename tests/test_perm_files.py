@@ -141,6 +141,20 @@ out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash"
                      {"choice": "y", "by": "alice", "chat": 111})
 check("gate: a bridge yes, as before", out["hookSpecificOutput"]["permissionDecisionReason"] == "alice said yes on Telegram", out)
 
+# ---- a settings file that does not parse: no rule counts, no «always», and one given anyway is not stored over it
+broken = '{"permissions": {"deny": ["Read(//k)"],}}'
+(proj / ".claude" / "settings.local.json").write_text(broken)
+sends.unlink()
+out, seen, pid = run("gate-permission.py", [str(consumer)], {"tool_name": "Bash", "tool_input": {"command": "make test"}, "cwd": str(proj)},
+                     {"choice": "a", "by": "alice", "chat": 111, "rules": ["Bash(make *)"]})
+said = sent_texts()
+check("gate, broken settings: the DM says so, no «always» button", seen and seen["rules"] == [] and "does not parse" in said[0]["text"]
+      and ":a\"" not in " ".join(said[0]["args"]), said and said[0])
+check("…an «always» allows the call, the file is left as it was, the admins and the agent are told",
+      (proj / ".claude" / "settings.local.json").read_text() == broken and "not stored" in said[-1]["text"]
+      and "rule NOT stored" in out["hookSpecificOutput"]["permissionDecisionReason"], (out, said[-1]))
+(proj / ".claude" / "settings.local.json").write_text(json.dumps(local))
+
 # ---- file rules in Claude Code's form, from both hooks (ccrules.file_rule): a NotebookEdit's notebook_path; the gate's
 # «always» on a Write
 nb = str(tmp / "out" / "n.ipynb")

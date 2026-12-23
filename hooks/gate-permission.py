@@ -52,19 +52,25 @@ import ccrules  # noqa: E402
 
 
 def load_rules():
-    """(allow, deny and ask) of the project's settings.json and settings.local.json; a list that is not one of strings
-    is skipped, as Claude Code skips it."""
-    allow, stop = [], []
+    """(allow, deny and ask, the first file that is not settings or None). A list that is not one of strings is skipped, as
+    Claude Code skips it; a file that does not parse may deny anything, so the caller lets no rule allow."""
+    allow, stop, broken = [], [], None
     for p in SETTINGS_FILES:
         try:
-            perm = json.loads(p.read_text()).get("permissions", {})
-        except (FileNotFoundError, json.JSONDecodeError, AttributeError):
+            cfg = json.loads(p.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            cfg = None
+        perm = cfg.get("permissions", {}) if isinstance(cfg, dict) else None
+        if not isinstance(perm, dict):
+            broken = broken or p
             continue
         for key, out in (("allow", allow), ("deny", stop), ("ask", stop)):
-            v = perm.get(key) if isinstance(perm, dict) else None
+            v = perm.get(key)
             if isinstance(v, list):
                 out.extend(r for r in v if isinstance(r, str))
-    return allow, stop
+    return allow, stop, broken
 
 
 def context(cwd=None):
@@ -73,17 +79,16 @@ def context(cwd=None):
 
 
 def store(rules):
-    """Append rules to the project's settings.local.json: the 'always' of a tap."""
-    path = HERE / "settings.local.json"
+    """Append rules to the project's settings.local.json: the 'always' of a tap. -> None, or why it was not written."""
+    def add(old):
+        cfg = json.loads(old) if old is not None else {}
+        allow = cfg.setdefault("permissions", {}).setdefault("allow", [])
+        allow += [r for r in rules if r not in allow]
+        return json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
     try:
-        cfg = json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        cfg = {}
-    allow = cfg.setdefault("permissions", {}).setdefault("allow", [])
-    allow += [r for r in rules if r not in allow]
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
-    tmp.rename(path)
+        ccrules.rewrite(HERE / "settings.local.json", add)
+    except (OSError, ValueError, AttributeError, TypeError) as e:  # not JSON or not settings: never start from an empty one
+        return f"settings.local.json: {e}"
 
 
 def _permission():
@@ -218,7 +223,9 @@ def main():
         sys.exit(0)
     tool = data.get("tool_name", "")
     tool_input = data.get("tool_input", {}) or {}
-    rules, stop = load_rules()
+    rules, stop, broken = load_rules()
+    if broken:
+        rules = []
     ctx = context(data.get("cwd"))
     missing = []
     if tool == "Bash":
@@ -241,14 +248,19 @@ def main():
         }))
         return
 
-    rules = hints(tool, tool_input, missing)
+    rules = [] if broken else hints(tool, tool_input, missing)
     got = {}
-    choice, by = _permission().ask(CONSUMER, data, rules, watch_pane=False, timeout_note="perm.note_denied", answer=got)
+    telegram = _permission()
+    choice, by = telegram.ask(CONSUMER, data, rules, watch_pane=False, timeout_note="perm.note_denied", answer=got,
+                              no_always=("perm.broken", {"file": str(broken)}) if broken else ("perm.no_always", {}))
     where = got.get("via") or "Telegram"
     if choice in ("y", "a"):
+        decision, reason = "allow", f"{by} said yes on {where}"
         if choice == "a":
-            store(got.get("rules") or rules)  # the rules edited where it was answered, if they were
-        decision, reason = "allow", f"{by} said yes on {where}" + (", rule stored" if choice == "a" else "")
+            why = store(got.get("rules") or rules)  # the rules edited where it was answered, if they were
+            reason += f", rule NOT stored: {why}" if why else ", rule stored"
+            if why:
+                telegram.tell(CONSUMER, "perm.not_stored", why=why)
     elif choice == "n":
         decision, reason = "deny", f"{by} said no on {where}"
     elif by == "timeout":
