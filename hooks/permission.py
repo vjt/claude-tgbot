@@ -4,10 +4,9 @@
 When Claude Code is about to ask for a permission, every admin of the consumer gets a DM from the
 agent's bot with the request and buttons: ✅ yes (this once), ✅ always (also store a rule, shown in the
 message, in .claude/settings.local.json), ❌ no (labels in strings.py, TELEGRAM_LANG). The rule is narrower than the one Claude Code suggests (a
-prefix, `git push:*`): built like gate-permission.py's hints, program and subcommand for a harmless
-command (`git log *`), the exact command where a `*` is a blank cheque (rm, curl, ssh, sed, systemctl…),
-the exact file (ccrules.file_rule: Edit for a Write or a NotebookEdit, the rule Claude Code checks them against), the
-exact domain. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
+prefix, `git push:*`): gate-permission.py's hints, the exact command, with a `*` only for a program that is harmless
+whatever it is given (`grep *`) and for a script's arguments, the exact file (ccrules.file_rule: Edit for a Write or a
+NotebookEdit, the rule Claude Code checks them against), the exact domain. No «always» where no rule can say just that. The bridge (bot.py) writes the tap to <consumer>/perm/<id>.answer;
 this hook waits for it and answers Claude Code, so the agent goes on with nobody at its pane.
 The dialog stays in the pane meanwhile (Claude Code runs the hook alongside it, measured 2026-11-27), and
 whichever answers first decides. Claude Code does not stop the hook when the pane answers, so the hook
@@ -207,8 +206,7 @@ def describe(hook: dict, shown: list[str], t) -> str:
     tool = hook.get("tool_name") or "?"
     what, desc = _what(hook)
     lines = [t("perm.asks", agent=_agent(hook), tool=tool), what + (f"\n({desc})" if desc else "")]
-    if shown:
-        lines.append(t("perm.always_is", rules=_cut(" + ".join(shown), 600)))
+    lines.append(t("perm.always_is", rules=_cut(" + ".join(shown), 600)) if shown else t("perm.no_always"))
     return "\n".join(lines)
 
 

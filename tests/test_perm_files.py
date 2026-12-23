@@ -85,7 +85,7 @@ out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "a", "by
                                                                "rules": ["Bash(git log --oneline *)"]})
 check("pending, once the DMs are out: tool, at, agent, what, desc, rules, kind, until",
       seen and seen["tool"] == "Bash" and seen["what"] == "git log --oneline -3" and seen["desc"] == "recent commits"
-      and seen["rules"] == ["Bash(git log *)"] and seen["kind"] == "dialog" and seen["agent"] == "proj"
+      and seen["rules"] == ["Bash(git log --oneline -3)"] and seen["kind"] == "dialog" and seen["agent"] == "proj"
       and isinstance(seen["until"], int) and seen["until"] > time.time(), seen)
 check("only the admin was sent the DM", [s["args"][s["args"].index("--chat") + 1] for s in sent_texts() if "--edit" not in s["args"]] == ["111"])
 d = out and out["hookSpecificOutput"]["decision"]
@@ -111,7 +111,7 @@ out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "n", "by
 check("no from elsewhere: «said no on pavarotti»", out["hookSpecificOutput"]["decision"]["message"] == "alice said no on pavarotti", out)
 out, seen, pid = run("permission.py", [str(consumer)], hook, {"choice": "a", "by": "alice", "chat": 0, "via": "x\ny", "rules": "Bash"})
 d = out["hookSpecificOutput"]["decision"]
-check("a bad via and bad rules are ignored: the hook's own rule", d["updatedPermissions"][0]["rules"] == [{"toolName": "Bash", "ruleContent": "git log *"}]
+check("a bad via and bad rules are ignored: the hook's own rule", d["updatedPermissions"][0]["rules"] == [{"toolName": "Bash", "ruleContent": "git log --oneline -3"}]
       and json.loads((perm / f"{pid}.done").read_text())["where"] == "telegram", d)
 
 # ---- «always» for a Write stores Edit(//path): Claude Code checks a file write against Edit rules only, a Write(…)

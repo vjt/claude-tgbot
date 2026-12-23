@@ -4,6 +4,7 @@ rules, a consumer with no admin (so what it does not allow it hands to the pane:
 nothing (a deny or ask rule may apply: Claude Code decides by its own rules). Rules in Claude Code's form are honoured
 as Claude Code honours them, and only so; deny rules are not passed over.
 usage: python3 tests/test_gate.py   (stdlib only; copies hooks/ and the modules they load beside a stub bin/tg-send)"""
+import importlib.util
 import json
 import os
 import shutil
@@ -128,6 +129,42 @@ os.symlink(A / "secret", A / "a" / "link")
 for name, allow, tool, inp, deny, ask, want, *cwd in CASES:
     got = gate(allow, tool, inp, deny, ask, cwd[0] if cwd else None)
     check(f"{name}: {want}", got == want, got)
+# ---- «always»: the rules stored for a command let it through the next time, and nothing else behind the same words
+os.environ.update(CLAUDE_PROJECT_DIR=str(proj), HOME=str(tmp / "home"))
+sys.argv, sys.dont_write_bytecode = ["gate"], True
+spec = importlib.util.spec_from_file_location("gate", root / "hooks" / "gate-permission.py")
+G = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(G)
+RM = "rm -rf /x"
+ALWAYS = [  # the command, the rules, another command they must not let through
+    ("ls -la d | grep -v x", ["Bash(ls *)", "Bash(grep *)"], RM),
+    ("git status -s", ["Bash(git status *)"], "git stash"),
+    ("make test", ["Bash(make test)"], "make install"),
+    ("git log -p", ["Bash(git log -p)"], "git log --output=f"),
+    ("git config user.name x", ["Bash(git config user.name x)"], "git config core.pager x"),
+    ("timeout 60 pytest -q", ["Bash(pytest -q)"], f"timeout 1 {RM}"),
+    ("nohup nice -n 5 ./run.sh", ["Bash(./run.sh)"], f"nohup {RM}"),
+    ("env A=1 make", ["Bash(env A=1 make)"], f"env A=1 {RM}"),
+    ("A=1 make", ["Bash(A=1 make)"], f"A=1 {RM}"),
+    ("flock l make", ["Bash(flock l make)"], f"flock l {RM}"),
+    ("source ./env.sh", ["Bash(source ./env.sh)"], "source /tmp/x"),
+    ("python3 tools/a.py 1 2", ["Bash(python3 tools/a.py *)"], "python3 b.py"),
+    ("python3 -c 'print(1)'", ["Bash(python3 -c 'print(1)')"], "python3 -c 'print(2)'"),
+    ("bash -x a.sh", ["Bash(bash -x a.sh)"], "bash -c x"),
+    ("awk '{print $1}' f", ["Bash(awk '{print $1}' f)"], "awk 1 f"),
+    (f"echo x > {A}/out/f", ["Bash(echo *)", f"Edit(/{A}/out/f)"], f"echo x > {A}/out/g"),
+    ("d=out; rm $d/x", ["Bash(d=out; rm $d/x)"], "d=/; rm $d/x"),  # no rule for the part: the whole line
+    ("find . | xargs rm", ["Bash(find . | xargs rm)"], "echo / | xargs rm"),
+]
+NEVER = ["rm $x", "rm *.o", "python3 -", "python3 - <<'E'\nprint(1)\nE", "bash -s", "xargs rm < f", "sed 's/a*/b/' f", "$x a", "eval \"$x\""]
+for cmd, want, other in ALWAYS:
+    got = G.hints("Bash", {"command": cmd}, G.bash_missing([], cmd, str(proj)))
+    check(f"always on {cmd!r}: {want}", got == want, got)
+    check(f"…lets it through, and not {other!r}", not G.bash_missing(got, cmd, str(proj)) and G.bash_missing(got, other, str(proj)),
+          (G.bash_missing(got, cmd, str(proj)), G.bash_missing(got, other, str(proj))))
+for cmd in NEVER:
+    got = G.hints("Bash", {"command": cmd}, G.bash_missing([], cmd, str(proj)))
+    check(f"no always on {cmd!r}", got == [], got)
 print(f"{ok}/{ok + fail}")
 shutil.rmtree(tmp)
 sys.exit(1 if fail else 0)

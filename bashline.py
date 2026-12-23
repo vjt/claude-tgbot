@@ -666,15 +666,20 @@ class Reader:
 
 class Piece:
     """What one command needs. `text`: the simple command a Bash rule has to cover, without its redirections ("" when it
-    does nothing outside the line's own shell), `full`: with them; `words`, their texts, and `values`, what the program
-    gets (None: not known), the program first; `inner`, the text without a wrapper it starts with (timeout 9 X: X), else
-    ""; `writes`: (the target as written, the paths it may be, None when not
-    known) of each output redirection. `reads`: the paths the shell opens for reading and those the words name."""
-    __slots__ = ("text", "full", "words", "values", "inner", "writes", "reads")
+    does nothing outside the line's own shell), `full`: with them. `words`: the words of `text`; `fixed`, whether each is
+    all in the line itself (no expansion but ~); `values`, what the program gets (None: not known), the program first.
+    `wrapped`: how many of the words are a wrapper (timeout 9 X: 2), `inner`: the text without them, "" when none is.
+    `writes`: (the target as written, the paths it may be, None when not known) of each output redirection. `reads`: the
+    paths the shell opens for reading and those the words name."""
+    __slots__ = ("text", "full", "words", "fixed", "values", "wrapped", "writes", "reads")
 
     def __init__(self):
-        self.text = self.full = self.inner = ""
-        self.words, self.values, self.writes, self.reads = [], [], [], []
+        self.text, self.full, self.wrapped = "", "", 0
+        self.words, self.fixed, self.values, self.writes, self.reads = [], [], [], [], []
+
+    @property
+    def inner(self):
+        return " ".join(self.words[self.wrapped:]) if self.wrapped else ""
 
 
 class Meaning:
@@ -832,8 +837,10 @@ class Meaning:
         before = [] if words and words[0].text in DECLARE else c.assigns
         if words and all(SAFE_ENV.fullmatch(a[0]) and self.literal(a[2]) is not None for a in before):
             before = []  # TZ=UTC date is `date` for the rules
-        p.words, p.full = [a[3].text for a in before] + texts, c.name
-        p.text, p.inner = " ".join(p.words), " ".join(texts[k:]) if k and not before else ""
+        p.words = [a[3].text for a in before] + texts
+        p.fixed = [all(kind == "tilde" or self.literal(Word(w.text, [(kind, t, q)])) is not None for kind, t, q in w.parts)
+                   for w in [*(a[3] for a in before), *words]]
+        p.text, p.full, p.wrapped = " ".join(p.words), c.name, 0 if before else k
         p.reads = self.paths([x.split("=", 1)[-1] if x.startswith("-") else x for x in v[1:] if x])
 
     def paths(self, names):

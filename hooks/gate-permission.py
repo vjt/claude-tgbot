@@ -46,7 +46,6 @@ PROJECT = Path(_cpd) if _cpd else Path(__file__).parent.parent.parent
 HERE = PROJECT / ".claude"
 SETTINGS_FILES = [HERE / "settings.json", HERE / "settings.local.json"]
 CONSUMER = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) > 1 else PROJECT
-INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby", "env", "sudo"}
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bashline  # noqa: E402
 import ccrules  # noqa: E402
@@ -113,22 +112,25 @@ def _write_ok(rules, paths, ctx):
 
 def bash_missing(rules, cmd, cwd=None):
     """What no rule covers: [] when the command is allowed, else a list of (the simple command, or `> target` for a write
-    with no Edit rule; the narrowest rule that would cover it, None where there is none)."""
-    ctx = context(cwd)
+    with no Edit rule; the narrowest rule that would cover it, or the whole line, None where neither can be written)."""
+    ctx, cmd = context(cwd), cmd.strip()
     if any(ccrules.parse(r) == ("Bash", cmd) for r in rules):  # an exact rule for the whole line (Claude Code matches it whole)
         return []
     try:
         pieces = bashline.pieces(cmd, ctx["cwd"])
     except bashline.CannotFollow:
-        return [(cmd, f"Bash({cmd})")]
+        return [(cmd, exact(cmd))]
     missing = []
     for p in pieces:
         if p.writes and ccrules.allows([r for r in rules if ">" in r], "Bash", {"command": p.full}, ctx):
             continue  # the rule names the command and where it writes
         if p.text and not _covered(rules, p.text, ctx) and not (p.inner and _covered(rules, p.inner, ctx)):
-            missing.append((p.text, f"Bash({bash_hint(p.text)})"))
+            missing.append((p.text, bash_hint(p)))
         missing += [(f"> {text}", ccrules.file_rule("Write", paths[0]) if paths and len(paths) == 1 else None)
                     for text, paths in p.writes if not _write_ok(rules, paths, ctx)]
+    if any(r is None for _, r in missing):  # no rule says one of them by itself: the whole line does, unless it is that one
+        r = None if any(cmd in (p.text, p.full, p.inner) for p in pieces) else exact(cmd)
+        missing = [(text, r) for text, _ in missing]
     return missing
 
 
@@ -159,43 +161,37 @@ def bash_stopped(stop, cmd, cwd=None):
                          for p in pieces for paths in (p.reads, *(w for _, w in p.writes)))
 
 
-# Programs whose hint is the exact command: a `*` after them is a blank cheque (delete, overwrite, download, run
-# elsewhere, signal). The operator can still widen the rule by hand.
-EXACT = {"rm", "mv", "cp", "dd", "tee", "chmod", "chown", "ln", "curl", "wget", "ssh", "scp", "rsync", "kill",
-         "pkill", "killall", "find", "xargs", "sed", "awk", "perl", "crontab", "systemctl", "docker", "sudo"}
+# What «always» may open with a `*`: programs that, whatever their arguments, only read, print or compute: no file
+# written, no other program run, nothing sent. Missing here, each for an option of its own: sort (-o), uniq (its second
+# operand), find (-exec), sed (w), awk (system), rg (--pre), xxd and tree (-o), file (-C), date (-s), git log, diff and
+# show (--output). Any other command is stored as it is; the operator can still widen a rule by hand.
+READS = {"ls", "cat", "head", "tail", "wc", "stat", "readlink", "realpath", "basename", "dirname", "echo", "printf", "cut", "tr",
+         "nl", "od", "tac", "rev", "paste", "join", "comm", "cmp", "diff", "cksum", "md5sum", "sha1sum", "sha256sum", "sha512sum",
+         "base64", "seq", "sleep", "df", "du", "ps", "pgrep", "uptime", "free", "id", "uname", "nproc", "jq", "grep", "egrep",
+         "fgrep", "which", "command -v", "git status", "git rev-parse", "git ls-files", "git ls-tree", "git show-ref",
+         "git describe", "git merge-base"}
+INTERPRETERS = {"bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby"}
 
 
-def bash_hint(simple):
-    """Narrowest reasonable rule for one simple command. Leading VAR=value stay literal (they
-    used to become `VAR=x *`, i.e. any command); interpreters pin the script, or `-m module`; `-c code` and the
-    EXACT programs stay exact, and so does a command with an option before its subcommand (git -C dir log); others
-    pin the program and a subcommand word, `*` only for what follows."""
-    words = simple.split()
-    i = 0
-    while i < len(words) and bashline.ASSIGN.match(words[i]):
-        i += 1
-    if i == len(words):
-        return simple
-    prog = words[i].rsplit("/", 1)[-1]
-    if prog in EXACT:
-        return simple
-    j = i + 1
-    if prog in INTERPRETERS:
-        while j < len(words) and words[j].startswith("-"):
-            if words[j] == "-c":
-                return simple
-            if words[j] == "-m":
-                j += 2  # the module
-                break
-            j += 1
-        else:
-            j += 1  # the script
-    elif j < len(words) and words[j].startswith("-"):
-        return simple  # an option before the subcommand (git -C dir log): `git *` would be a blank cheque
-    elif j < len(words) and re.fullmatch(r"[a-z][a-z0-9-]*", words[j]):
-        j += 1  # subcommand: git log, docker ps
-    pinned = " ".join(words[:j])
-    return pinned if j >= len(words) else f"{pinned} *"
+def exact(command):
+    """The rule for this command and no other; None where a rule cannot say it: a `*` in it would match anything, and with
+    a backslash or a line break Claude Code was not seen to match."""
+    r = f"Bash({command})"
+    return r if not re.search(r"[*\\\n]", command) and ccrules.parse(r) == ("Bash", command) else None
+
+
+def bash_hint(p):
+    """The narrowest reasonable rule for one simple command: a `*` for the arguments of a program in READS, and for those
+    of a script an interpreter runs (python3 script.py *); else the command itself, or None when what it runs is not all
+    in its text ($x, *.txt, code on the standard input). A wrapper (timeout, nice…) is left out: the rule is of what it runs."""
+    words, fixed = p.words[p.wrapped:], p.fixed[p.wrapped:]
+    for n in (1, 2):
+        head = " ".join(words[:n])
+        if len(words) >= n and all(fixed[:n]) and (head in READS or n == 2 and words[0] in INTERPRETERS and words[1][0] != "-"):
+            return exact(head) and f"Bash({head} *)"
+    if words[0] in INTERPRETERS and all(w[0] == "-" and w not in ("-V", "--version") for w in words[1:]) or words[0] == "xargs":
+        return None  # what it runs comes from elsewhere
+    return exact(" ".join(words)) if all(fixed) else None
 
 
 def hints(tool, tool_input, missing=()):
@@ -207,7 +203,8 @@ def hints(tool, tool_input, missing=()):
         r = ccrules.file_rule(tool, tool_input.get(ccrules.PATH_KEY[tool]))
         return [r] if r else []
     if tool == "Bash":
-        return list(dict.fromkeys(r for _, r in missing if r))
+        rules = dict.fromkeys(r for _, r in missing)
+        return [] if None in rules else list(rules)
     if tool == "Skill":
         n = tool_input.get("skill")
         return [f"Skill({n})"] if n else []
