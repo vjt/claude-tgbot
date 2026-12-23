@@ -25,7 +25,9 @@ import sys
 import time
 from pathlib import Path
 
-EVENT = re.compile(r"(?:^|\] |\\n|>)(?:MSG|VOICE|PHOTO|DOCUMENT|COMMAND) (-?\d+) (\d+) ", re.M)
+# Only at the start of a line, bare or as claude-watchd (`[name] `) and Monitor (`<event>`) hand it on: a
+# message may quote one, and its text is JSON, which holds no line break.
+EVENT = re.compile(r"^(?:\[[^\]\"\n]+\] |<event>)?(?:MSG|VOICE|PHOTO|DOCUMENT|COMMAND) (-?\d+) (\d+) ", re.M)
 TG_SEND = Path(__file__).resolve().parent.parent / "bin" / "tg-send"
 KEEP = 500  # reacted messages remembered, so none gets a second call
 CLEAR_MAX = 3600  # a /clear not done within this is not announced
@@ -105,7 +107,7 @@ def _tail(path: str | None) -> str:
     quote events it only read. Whole turn, not a byte window: screenshots make a turn megabytes."""
     try:
         with open(path, "rb") as f:
-            rows = f.read().decode("utf-8", "ignore").splitlines()
+            rows = f.read().decode("utf-8", "ignore").split("\n")
     except (OSError, TypeError):
         return ""
     out = []
