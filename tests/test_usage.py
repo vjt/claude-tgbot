@@ -3,7 +3,8 @@
 samplers any answer of their slot), one sample per slot, a failure holds for CACHE_TTL or the 429's Retry-After, another credentials file is another
 account, no shared file still works. The endpoint is a stub: nothing leaves the host.
 usage: python3 tests/test_usage.py   (stdlib only)"""
-import email.message, io, json, os, sys, tempfile, threading, time, urllib.error
+import contextlib, email.message, io, json, os, sys, tempfile, threading, time, urllib.error
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -175,6 +176,62 @@ for t in threads:
     t.join()
 check("four at once, one call", len(calls) == 1, calls)
 check("all four answered", out == [ANSWER] * 4, out)
+
+# the CLI: the week from the bridge's samples, the 5 h session from the account's last shared answer, no call of its own
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+# a zone where it is about noon: no sample near midnight, so the week's line decides
+off = 12 - time.gmtime().tm_hour
+NOON = f"Etc/GMT{-off:+d}" if off else "UTC"
+
+
+def cli(name, *limits, week=10.0, shared=True):
+    """main()'s JSON for a consumer dir with one sample of the week and these limits in the shared answer."""
+    now = time.time()
+    reset()
+    d = tmp / f"cli-{name}"
+    d.mkdir()
+    cred, cache = creds(f"creds-{name}"), d / "cache"
+    (d / ".env").write_text(f"TELEGRAM_USAGE_CREDS={cred}\nXDG_CACHE_HOME={cache}\nTELEGRAM_BUDGET_PY=/nonexistent\n"
+                              f"TELEGRAM_TZ={NOON}\n")
+    (d / "usage-samples.json").write_text(json.dumps([[now - 60, week, now + 3 * 86400]]))
+    if shared:
+        u = bridge(cred, cache=cache, name=f"cli-{name}")
+        Path(u.shared).parent.mkdir(parents=True)
+        weekly = {"kind": "weekly_all", "percent": week, "resets_at": iso(now + 3 * 86400)}
+        u._shared_write({"ok": {"at": now - 60, "data": {"limits": [*limits, weekly]}}})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        usage.main(str(d))
+    return json.loads(out.getvalue()), now
+
+
+def session(pct, resets_at):
+    return {"kind": "session", "percent": pct, "resets_at": resets_at}
+
+
+o, now = cli("low", session(19.0, iso(time.time() + 3600)))
+check("cli: the 5 h session, its percent, reset and level", o.get("session") == {"pct": 19, "reset": o.get("session", {}).get("reset"), "level": 0}
+      and abs(o["session"]["reset"] - now - 3600) < 5, o)
+check("cli: the week's line first, the session's after", o["lines"][0].startswith("week 10%") and any(x.startswith("5h session 19%") for x in o["lines"][1:]), o["lines"])
+check("cli: a quiet session leaves the verdict alone", o["level"] == 0 and o["week"]["level"] == 0, o)
+check("cli: no call to the usage endpoint", usage.USAGE_URL not in calls, calls)
+o, _ = cli("high", session(85.0, iso(time.time() + 3600)))
+check("cli: a session nearly gone is the verdict's, not the week's", (o["level"], o["session"]["level"], o["week"]["level"]) == (1, 1, 0), o)
+o, _ = cli("gone", session(100.0, iso(time.time() + 3600)))
+check("cli: a session used up: tokens gone", (o["level"], o["session"]["level"], o["week"]["level"]) == (3, 3, 0), o)
+o, _ = cli("ended", session(100.0, iso(time.time() - 1)))
+check("cli: a window already reset says nothing", "session" not in o and o["level"] == 0 and not any("5h" in x for x in o["lines"]), o)
+o, _ = cli("fresh", session(0.0, None))
+check("cli: no window open: 0%, no reset", o.get("session") == {"pct": 0, "reset": None, "level": 0}, o)
+o, _ = cli("week over", session(5.0, iso(time.time() + 3600)), week=99.0)
+check("cli: the week over its line is the week's level, not the session's", (o["level"], o["week"]["level"], o["session"]["level"]) == (2, 2, 0), o)
+o, _ = cli("none")
+check("cli: a plan without the 5 h limit has no session", "session" not in o and o["week"]["pct"] == 10, o)
+o, _ = cli("unshared", shared=False)
+check("cli: no shared answer: the week alone", "session" not in o and o["week"]["pct"] == 10, o)
 
 print(f"\n{ok} ok, {fail} failed")
 sys.exit(1 if fail else 0)

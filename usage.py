@@ -44,14 +44,15 @@ as tokens gone (the agent cannot answer), a partial one or maintenance as a risk
 shows in /status.
 
 `python3 usage.py <consumer dir>`: the same verdict for another program (a status page), as one JSON
-line {at, level, lines, week, today?, chart}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3, lines =
-/usage's lines (the week's first) and the status page's, week = {pct, line} and today = {spent, budget} in percent
-of the week, the numbers behind those lines (today only with a sample near midnight), chart = {reset, hourly,
-line}, the week drawn: reset as an epoch, hourly[i] = the percent at the last sample of the week's hour i (null
+line {at, level, lines, week, today?, session?, chart}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3,
+lines = /usage's lines (the week's first) and the status page's, week = {pct, line, level} and today = {spent, budget} in
+percent of the week, the numbers behind those lines (today only with a sample near midnight), session = {pct, reset,
+level}, the 5-hour window (reset an epoch, null with no window open), only for a plan that has it and until its reset;
+level is the worst of the week's, the session's and the status page's. chart = {reset, hourly, line}, the week drawn: reset as an epoch, hourly[i] = the percent at the last sample of the week's hour i (null
 for an hour without one; the week starts at reset - 7 days), line = the budget line at the week's start and at
-the reset. It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...) and the bridge's samples, which the
-bridge takes every SAMPLE_EVERY: no token read, no call to the usage endpoint, nothing written. So only the week
-is there, not the 5-hour window.
+the reset. It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...), the bridge's samples, which the bridge
+takes every SAMPLE_EVERY, and for the session the account's last shared answer: no token read, no call to the usage
+endpoint, nothing written.
 """
 from __future__ import annotations
 
@@ -275,6 +276,14 @@ class Usage:
             out.append((kind, float(lim["percent"]), _epoch(lim.get("resets_at")), label))
         return out
 
+    def session(self, now: float) -> tuple[float, float | None] | None:
+        """(percent, reset epoch or None) of the 5-hour window in the account's last shared answer. None when the plan has
+        none, or when that window has reset since: its percent says nothing about the one after."""
+        for kind, pct, reset, _ in self.limits(self._shared_read().get("ok", {}).get("data", {})):
+            if kind == "session" and (reset is None or reset > now):
+                return pct, reset
+        return None
+
     # ---- verdicts --------------------------------------------------------
 
     def status(self, data: dict, now: float | None = None, short: bool = False) -> tuple[int, str]:
@@ -421,6 +430,12 @@ def _epoch(iso) -> float | None:
         return None
 
 
+def _limit(kind: str, pct: float, reset: float | None) -> dict:
+    """A limit as the endpoint's answer has it."""
+    return {"kind": kind, "percent": pct,
+            "resets_at": reset and datetime.fromtimestamp(reset, timezone.utc).isoformat()}
+
+
 def _linear(reset_ts: float, now_ts: float | None = None) -> float:
     now_ts = time.time() if now_ts is None else now_ts
     return 100 * (now_ts - (reset_ts - WEEK)) / WEEK
@@ -454,19 +469,23 @@ def main(consumer: str) -> int:
         return 1
     at, pct, reset = u.samples[-1]
     now = time.time()
-    data = {"limits": [{"kind": "weekly_all", "percent": pct,
-                        "resets_at": datetime.fromtimestamp(reset, timezone.utc).isoformat()}]}
-    level, _ = u.status(data, now)
-    lines = u.report(data, now).split("\n")[1:]  # the first is the title
+    limits = [_limit("weekly_all", pct, reset)]
+    if session := u.session(now):
+        limits.append(_limit("session", *session))
+    levels = [u.status({"limits": [lim]}, now)[0] for lim in limits]
+    level = max(levels)
+    lines = u.report({"limits": limits}, now).split("\n")[1:]  # the first is the title
     down = u.service()
     if isinstance(down, list):
         svc, line = u.service_status(down)
         level = max(level, svc)
         lines += [line] if line else []
     out = {"at": int(at), "level": level, "lines": lines,
-           "week": {"pct": round(pct, 1), "line": round(u.ceiling(reset, now), 1)}}
+           "week": {"pct": round(pct, 1), "line": round(u.ceiling(reset, now), 1), "level": levels[0]}}
     if today := u._today(pct, reset, now):
         out["today"] = {"spent": round(today[0], 1), "budget": round(today[1], 1)}
+    if session:
+        out["session"] = {"pct": _short(session[0]), "reset": session[1] and int(session[1]), "level": levels[1]}
     # the week drawn, one point an hour: a page's state stays small
     start, hourly = reset - WEEK, []
     for t, p, r in sorted(u.samples):
