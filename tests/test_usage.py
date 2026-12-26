@@ -177,6 +177,21 @@ for t in threads:
 check("four at once, one call", len(calls) == 1, calls)
 check("all four answered", out == [ANSWER] * 4, out)
 
+# a sample keeps the 5 h session beside the week, and one written before it did is still read
+end = time.time() + 3600
+ANSWER["limits"].append({"kind": "session", "percent": 7.0, "resets_at": datetime.fromtimestamp(end, timezone.utc).isoformat()})
+reset()
+b = bridge(creds("both"), name="both")
+Path(b.samples_path).write_text(json.dumps([[time.time() - 700, 41.0, usage._epoch(RESET)]]))
+b = bridge(creds("both"), name="both")
+b.fetch()
+kept = json.loads(Path(b.samples_path).read_text())
+check("a sample: the week and the session, one line", len(kept) == 2 and kept[0][1] == 41 and kept[1][1] == 42 and kept[1][3] == 7
+      and abs(kept[1][4] - end) < 1, kept)
+b = bridge(creds("both"), name="both")
+check("…read back as written, the older one without a session", [s[3:] for s in b.samples] == [(None, None), (7.0, kept[1][4])], b.samples)
+ANSWER["limits"].pop()
+
 # the CLI: the week from the bridge's samples, the 5 h session from the account's last shared answer, no call of its own
 def iso(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat()
@@ -187,8 +202,9 @@ off = 12 - time.gmtime().tm_hour
 NOON = f"Etc/GMT{-off:+d}" if off else "UTC"
 
 
-def cli(name, *limits, week=10.0, shared=True):
-    """main()'s JSON for a consumer dir with one sample of the week and these limits in the shared answer."""
+def cli(name, *limits, week=10.0, shared=True, before=()):
+    """main()'s JSON for a consumer dir with one sample of the week and these limits in the shared answer; before: the
+    samples kept before that one."""
     now = time.time()
     reset()
     d = tmp / f"cli-{name}"
@@ -196,7 +212,7 @@ def cli(name, *limits, week=10.0, shared=True):
     cred, cache = creds(f"creds-{name}"), d / "cache"
     (d / ".env").write_text(f"TELEGRAM_USAGE_CREDS={cred}\nXDG_CACHE_HOME={cache}\nTELEGRAM_BUDGET_PY=/nonexistent\n"
                               f"TELEGRAM_TZ={NOON}\n")
-    (d / "usage-samples.json").write_text(json.dumps([[now - 60, week, now + 3 * 86400]]))
+    (d / "usage-samples.json").write_text(json.dumps([*before, [now - 60, week, now + 3 * 86400]]))
     if shared:
         u = bridge(cred, cache=cache, name=f"cli-{name}")
         Path(u.shared).parent.mkdir(parents=True)
@@ -213,7 +229,7 @@ def session(pct, resets_at):
 
 
 o, now = cli("low", session(19.0, iso(time.time() + 3600)))
-check("cli: the 5 h session, its percent, reset and level", o.get("session") == {"pct": 19, "reset": o.get("session", {}).get("reset"), "level": 0}
+check("cli: the 5 h session, its percent, reset and level", {**o.get("session", {}), "points": 0} == {"pct": 19, "reset": o.get("session", {}).get("reset"), "level": 0, "points": 0}
       and abs(o["session"]["reset"] - now - 3600) < 5, o)
 check("cli: the week's line first, the session's after", o["lines"][0].startswith("week 10%") and any(x.startswith("5h session 19%") for x in o["lines"][1:]), o["lines"])
 check("cli: a quiet session leaves the verdict alone", o["level"] == 0 and o["week"]["level"] == 0, o)
@@ -225,7 +241,17 @@ check("cli: a session used up: tokens gone", (o["level"], o["session"]["level"],
 o, _ = cli("ended", session(100.0, iso(time.time() - 1)))
 check("cli: a window already reset says nothing", "session" not in o and o["level"] == 0 and not any("5h" in x for x in o["lines"]), o)
 o, _ = cli("fresh", session(0.0, None))
-check("cli: no window open: 0%, no reset", o.get("session") == {"pct": 0, "reset": None, "level": 0}, o)
+check("cli: no window open: 0%, no reset, nothing to draw", o.get("session") == {"pct": 0, "reset": None, "level": 0}, o)
+end = time.time() + 7200  # a window begun 3 h ago
+wk = time.time() + 3 * 86400
+o, now = cli("drawn", session(30.0, iso(end)), before=[
+    [end - 6 * 3600, 8.0, wk, 90.0, end - 5 * 3600],  # the window before it
+    [end - 5 * 3600 + 600, 9.0, wk, 2.0, end], [end - 5 * 3600 + 1200, 9.0, wk, 4.5, end + 1],
+    [end - 4 * 3600, 9.0, wk], [end - 3 * 3600, 9.0, wk, None, None]])  # one kept before the session was, one without a window
+pts = o["session"].get("points", [])
+check("cli: the window drawn: its own samples, seconds from its start, and the answer the percent is from",
+      [p for _, p in pts] == [2, 4.5, 30] and all(abs(t - w) <= 2 for (t, _), w in zip(pts, (600, 1200, 10800 - 60))), pts)
+check("cli: the week drawn from the same samples", o["chart"]["hourly"][-1] == 10 and 9 in o["chart"]["hourly"], o["chart"])
 o, _ = cli("week over", session(5.0, iso(time.time() + 3600)), week=99.0)
 check("cli: the week over its line is the week's level, not the session's", (o["level"], o["week"]["level"], o["session"]["level"]) == (2, 2, 0), o)
 o, _ = cli("none")

@@ -13,8 +13,8 @@ from this side would rotate it under the live session.
 The weekly budget line: `ceiling(reset_ts, now_ts)` from TELEGRAM_BUDGET_PY (default
 ~/.claude/usage.py) when that file exists, else a straight line from 0% to 100% over the week.
 
-Every fetch leaves a (time, weekly percent, reset) sample in the bridge's samples file, the current
-week's, and the bridge fetches every SAMPLE_EVERY on its own, so the samples are there whether anyone
+Every fetch leaves a sample in the bridge's samples file, the current week's: (time, weekly percent,
+reset, session percent, its reset), the last two null without a 5-hour window open, and the bridge fetches every SAMPLE_EVERY on its own, so the samples are there whether anyone
 asks or not.
 
 One call per account, not per bridge: the endpoint answers 429 when several bridges of the same account
@@ -47,8 +47,8 @@ shows in /status.
 line {at, level, lines, week, today?, session?, chart}: at = the newest sample's time, level OK/RISK/OVER/OUT as 0-3,
 lines = /usage's lines (the week's first) and the status page's, week = {pct, line, level} and today = {spent, budget} in
 percent of the week, the numbers behind those lines (today only with a sample near midnight), session = {pct, reset,
-level}, the 5-hour window (reset an epoch, null with no window open), only for a plan that has it and until its reset;
-level is the worst of the week's, the session's and the status page's. chart = {reset, hourly, line}, the week drawn: reset as an epoch, hourly[i] = the percent at the last sample of the week's hour i (null
+level, points?}, the 5-hour window (reset an epoch, null with no window open), only for a plan that has it and until its
+reset, points = the window drawn: [seconds since it began, percent] of each sample taken in it, oldest first; level is the worst of the week's, the session's and the status page's. chart = {reset, hourly, line}, the week drawn: reset as an epoch, hourly[i] = the percent at the last sample of the week's hour i (null
 for an hour without one; the week starts at reset - 7 days), line = the budget line at the week's start and at
 the reset. It reads the consumer's .env (TELEGRAM_LANG, TELEGRAM_TZ, ...), the bridge's samples, which the bridge
 takes every SAMPLE_EVERY, and for the session the account's last shared answer: no token read, no call to the usage
@@ -74,6 +74,7 @@ USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 STATUS_URL = "https://status.anthropic.com/api/v2/summary.json"
 COMPONENTS = "Claude API (api.anthropic.com),Claude Code"
 WEEK = 7 * 86400
+SESSION = 5 * 3600
 CACHE_TTL = 120  # seconds: one fetch serves a burst of messages
 RISK_MARGIN = 5  # weekly within this many points of the line = at risk
 SESSION_RISK = 80  # 5h window at or above this percent = at risk
@@ -104,10 +105,11 @@ class Usage:
         self._status_cache: tuple[float, list | None] = (0.0, None)
         self._warned: dict[int, tuple[int, float]] = {}  # chat_id -> (level, when)
         self.samples_path = samples
-        self.samples: list[tuple[float, float, float]] = []  # (when, weekly percent, reset)
+        # (when, weekly percent, reset, session percent, its reset): the last two None without a window, or not kept then
+        self.samples: list[tuple[float, float, float, float | None, float | None]] = []
         try:
             with open(samples) as f:
-                self.samples = [tuple(map(float, s)) for s in json.load(f)]
+                self.samples = [(*map(float, s[:3]), *(s[3:5] or (None, None))) for s in json.load(f)]
         except (TypeError, OSError, ValueError):
             pass
 
@@ -215,15 +217,15 @@ class Usage:
     def _sample(self, data: dict, now: float) -> None:
         """Keep this fetch's weekly percent, for the current week: the pace and the midnight sample need the
         last two days, a chart of the week (the CLI below) all of it."""
-        week = [(pct, reset) for kind, pct, reset, _ in self.limits(data) if kind == "weekly_all" and reset]
-        if not week:
+        open_ = {kind: (pct, reset) for kind, pct, reset, _ in self.limits(data) if reset}
+        if "weekly_all" not in open_:
             return
-        pct, reset = week[0]
+        pct, reset = open_["weekly_all"]
         keep = [s for s in self.samples if abs(s[2] - reset) < 3600 and now - s[0] < WEEK]
         if keep and keep[-1][0] // SAMPLE_EVERY >= now // SAMPLE_EVERY:  # one per slot of SAMPLE_EVERY
             self.samples = keep
             return
-        self.samples = keep + [(now, pct, reset)]
+        self.samples = keep + [(now, pct, reset, *open_.get("session", (None, None)))]
         if not self.samples_path:
             return
         tmp = f"{self.samples_path}.tmp"
@@ -276,12 +278,13 @@ class Usage:
             out.append((kind, float(lim["percent"]), _epoch(lim.get("resets_at")), label))
         return out
 
-    def session(self, now: float) -> tuple[float, float | None] | None:
-        """(percent, reset epoch or None) of the 5-hour window in the account's last shared answer. None when the plan has
-        none, or when that window has reset since: its percent says nothing about the one after."""
-        for kind, pct, reset, _ in self.limits(self._shared_read().get("ok", {}).get("data", {})):
+    def session(self, now: float) -> tuple[float, float | None, float] | None:
+        """(percent, reset epoch or None, when it was read) of the 5-hour window in the account's last shared answer. None
+        when the plan has none, or when that window has reset since: its percent says nothing about the one after."""
+        ok = self._shared_read().get("ok", {})
+        for kind, pct, reset, _ in self.limits(ok.get("data", {})):
             if kind == "session" and (reset is None or reset > now):
-                return pct, reset
+                return pct, reset, ok["at"]
         return None
 
     # ---- verdicts --------------------------------------------------------
@@ -467,11 +470,11 @@ def main(consumer: str) -> int:
     if not u.samples:
         print("usage.py: no samples", file=sys.stderr)
         return 1
-    at, pct, reset = u.samples[-1]
+    at, pct, reset = u.samples[-1][:3]
     now = time.time()
     limits = [_limit("weekly_all", pct, reset)]
     if session := u.session(now):
-        limits.append(_limit("session", *session))
+        limits.append(_limit("session", *session[:2]))
     levels = [u.status({"limits": [lim]}, now)[0] for lim in limits]
     level = max(levels)
     lines = u.report({"limits": limits}, now).split("\n")[1:]  # the first is the title
@@ -485,10 +488,14 @@ def main(consumer: str) -> int:
     if today := u._today(pct, reset, now):
         out["today"] = {"spent": round(today[0], 1), "budget": round(today[1], 1)}
     if session:
-        out["session"] = {"pct": _short(session[0]), "reset": session[1] and int(session[1]), "level": levels[1]}
+        now_pct, end, read = session
+        out["session"] = {"pct": _short(now_pct), "reset": end and int(end), "level": levels[1]}
+        if end:  # the window drawn: its samples, and the answer that percent is from, newer than the last of them or the same
+            taken = {t: p for t, _, _, p, r in u.samples if r and abs(r - end) < 3600} | {read: now_pct}
+            out["session"]["points"] = [[int(t - (end - SESSION)), _short(p)] for t, p in sorted(taken.items()) if t >= end - SESSION]
     # the week drawn, one point an hour: a page's state stays small
     start, hourly = reset - WEEK, []
-    for t, p, r in sorted(u.samples):
+    for t, p, r, *_ in u.samples:
         if abs(r - reset) < 3600 and start <= t < reset:
             i = int((t - start) // 3600)
             hourly += [None] * (i + 1 - len(hourly))
