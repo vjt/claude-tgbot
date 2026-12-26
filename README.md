@@ -42,7 +42,7 @@ Single external dependency for the bridge: `python-telegram-bot`. `tg-send` and 
 | file | what | written by |
 |---|---|---|
 | `.env` | bot token and options (`.env.example`) | you |
-| `users.json` | `{"<user_id>": {"role": "admin\|publisher\|viewer", "name": "…"}}` | the first admin by hand; the rest the bridge |
+| `users.json` | `{"<user_id>": {"role": "admin\|publisher\|viewer", "name": "…"}}`, with `"off": true` for one turned off | the first admin by hand; the rest the bridge |
 | `chats.json` | `{"<chat_id>": "<title>"}`, the groups it listens in; `{"title": …, "addressed_only": true}` only lets through what names or answers the bot | the bridge (`addressed_only`: the 🔕/🔔 button of `/chats`) |
 | `bot.stdout.log` | the event stream | the service |
 | `bot.log` | raw log: in, out, denied | the bridge |
@@ -84,7 +84,9 @@ Hard boundary at the bridge, not in the LLM. An update reaches the agent only if
 - **publisher** — talks to the agent (messages, files, commands), no permission DMs.
 - **viewer** — reaches the agent with **no authority**: events arrive tagged `role=viewer` and the agent must not act on them. A policy role, not a security boundary: it relies on the agent honouring the tag.
 
-Publishers, viewers and groups are managed from Telegram, by an admin, never in a file by hand: `/users` in private lists everyone with buttons to swap a role or drop someone; an unknown user's `/start` in private sends every admin a DM with 👤 publisher / 👁 viewer / ❌ no (once per run of the bridge, so a stranger cannot flood them); `/allow@<bot>` in a group lets the bridge listen there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats` in private lists the groups with a ❌ button each.
+Publishers, viewers and groups are managed from Telegram, by an admin, never in a file by hand: `/users` in private lists everyone with buttons to turn someone off and on again (⏸ / ▶️), swap a role, or drop someone (❌); an unknown user's `/start` in private sends every admin a DM with 👤 publisher / 👁 viewer / ❌ no (once per run of the bridge, so a stranger cannot flood them); `/allow@<bot>` in a group lets the bridge listen there (by name: a bare `/allow` in a group with several bridges would open it to all of them); `/chats` in private lists the groups with a ❌ button each.
+
+Someone turned off stays in the list with role and name, and is a stranger to the bridge until turned on again: nothing it writes reaches the agent, no command answers it but `/start` with its ids, and that `/start` sends the admins no request. A new role does not turn it on.
 
 Telegram identities are numeric and assigned by Telegram, so there is no second check on top of them.
 

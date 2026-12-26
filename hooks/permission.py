@@ -69,9 +69,9 @@ def main() -> None:
 
 
 def _admins(users: Path) -> list[str]:
-    """The admins in the bridge's users.json, the only list of who reaches the agent."""
+    """The admins in the bridge's users.json, the only list of who reaches the agent, without who is turned off."""
     try:
-        return [uid for uid, u in json.loads(users.read_text()).items() if u.get("role") == "admin"]
+        return [uid for uid, u in json.loads(users.read_text()).items() if u.get("role") == "admin" and not u.get("off")]
     except (OSError, ValueError):
         return []
 

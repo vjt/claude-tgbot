@@ -100,6 +100,12 @@ def said(method="answerCallbackQuery"):
     return next((p.get("text") for m, p in reversed(Net.calls) if m == method), None)
 
 
+def keys():
+    """The buttons of the last message edited."""
+    kb = next((p["reply_markup"] for m, p in reversed(Net.calls) if m == "editMessageText" and p.get("reply_markup")), {"inline_keyboard": []})
+    return [b["callback_data"] for row in (json.loads(kb) if isinstance(kb, str) else kb)["inline_keyboard"] for b in row]
+
+
 def ask(pid, held=True):
     """A request as a hook writes it. -> its descriptor, or None for one whose hook is dead."""
     f = open(PERM / f"{pid}.json", "w")
@@ -146,6 +152,34 @@ async def users_and_chats(feed):
     check("one put in decides at once; the tap changes its own entry and nothing else", got == {**now, "3": {"role": "publisher", "name": "carol"}}, got)
     await feed(tap(1, "users:rm:4"))
     check("no tap changes an admin", json.loads(f.read_text()) == got)
+    f.write_text(json.dumps(USERS))
+    hello = lambda: feed(upd(uid=3, text="hello"))
+    check("a viewer reaches the agent", "role=viewer" in await hello())
+    await feed(tap(3, "users:off:3"))
+    check("a viewer turns nobody off", json.loads(f.read_text()) == USERS and said() == "admins only", said())
+    await feed(tap(1, "users:off:3"))
+    check("turned off: still in the file, with the role and the name", json.loads(f.read_text()) == {**USERS, "3": {**USERS["3"], "off": True}}
+          and said() == "⏸ off", (f.read_text(), said()))
+    check("…listed as off, with a button that turns it on", "⏸ carol" in said("editMessageText") and "users:on:3" in keys(), (said("editMessageText"), keys()))
+    check("…what it writes does not reach the agent", await hello() == "")
+    asked = len([1 for m, p in Net.calls if m == "sendMessage" and "asks to get in" in p.get("text", "")])
+    out = await feed(upd(uid=3, **cmd("/start")))
+    check("…and its /start is no request to get in", out == "" and asked == len([1 for m, p in Net.calls if m == "sendMessage" and "asks to get in" in p.get("text", "")]), out)
+    await feed(tap(1, "users:publisher:3"))
+    check("a new role leaves it off", json.loads(f.read_text())["3"] == {"role": "publisher", "name": "carol", "off": True}, f.read_text())
+    await feed(tap(1, "access:viewer:3"))
+    check("…also from the button of an old request", json.loads(f.read_text())["3"] == {"role": "viewer", "name": "carol", "off": True}, f.read_text())
+    await feed(tap(1, "users:on:3"))
+    check("turned on: as it was", json.loads(f.read_text()) == USERS and said() == "▶️ on" and "role=viewer" in await hello(), (f.read_text(), said()))
+    await feed(tap(1, "users:on:99"))
+    check("nobody is made by turning on one who is not there", json.loads(f.read_text()) == USERS, f.read_text())
+    await feed(tap(1, "users:off:2"))
+    check("no tap turns an admin off", json.loads(f.read_text()) == USERS, f.read_text())
+    f.write_text(json.dumps({**USERS, "2": {**USERS["2"], "off": True}}))
+    await feed(tap(2, "users:off:3"))
+    check("an admin turned off by hand decides nothing", said() == "not authorized", said())
+    await feed(tap(1, "users:rm:2"))
+    check("…and no tap drops it", "2" in json.loads(f.read_text()), f.read_text())
     f.write_text('{"1": ')
     out = await feed(upd(text="hello"))
     check("a file half written: the last good one counts", "MSG 1 " in out, out)

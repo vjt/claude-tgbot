@@ -170,8 +170,8 @@ MAX_FILE_BYTES = (2000 if LOCAL_MODE else 20) * 1024 * 1024
 GET_FILE_READ_TIMEOUT = 900.0
 
 
-# Who reaches the agent, {"<user_id>": {"role": "admin|publisher|viewer", "name": "<for /users>"}}, and the
-# groups the bridge listens in, {"<chat_id>": "<title>"}: two files in the consumer dir, never .env, so there is
+# Who reaches the agent, {"<user_id>": {"role": "admin|publisher|viewer", "name": "<for /users>"}} (with "off": true:
+# kept, with its role, and nobody to the bridge until it goes), and the groups the bridge listens in, {"<chat_id>": "<title>"}: two files in the consumer dir, never .env, so there is
 # one place to look. Publishers, viewers and groups are managed from Telegram by an admin (/users, /chats,
 # /allow, the buttons of an access request); admins only on disk: they are the operator's root of trust, and
 # the bridge never makes, changes or drops one. A private chat has chat_id == user_id, so an allowed user's DM
@@ -182,7 +182,7 @@ CHATS_FILE = CONSUMER_DIR / "chats.json"
 ROLES = ("admin", "publisher", "viewer")
 CHATS_DATA = re.compile(r"^chats:(rm|addr):(-?\d+)$")
 # users: from the /users list (redrawn after the tap), access: from an access request (the message notes it)
-USERS_DATA = re.compile(r"^(users|access):(publisher|viewer|rm):(\d+)$")
+USERS_DATA = re.compile(r"^(users|access):(publisher|viewer|rm|off|on):(\d+)$")
 
 
 def _load(path: Path) -> dict:
@@ -211,8 +211,14 @@ def _table(path: Path) -> dict:
     return _GOOD.get(path, {})
 
 
-def _users() -> dict:
+def _listed() -> dict:
+    """Everyone in the file, those turned off too: for /users and what it changes."""
     return {k: v for k, v in _table(USERS_FILE).items() if isinstance(v, dict) and v.get("role") in ROLES}
+
+
+def _users() -> dict:
+    """Who reaches the agent."""
+    return {k: v for k, v in _listed().items() if not v.get("off")}
 
 
 def _chats() -> dict:
@@ -415,7 +421,7 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text(
             T("start.denied", uid=uid, cid=cid)
         )
-        if c.type == "private" and role == "none" and uid not in ASKED:
+        if c.type == "private" and uid not in _listed() and uid not in ASKED:  # one turned off is no request
             await _ask_access(context.bot, u)
 
 
@@ -957,17 +963,18 @@ ROLE_ICON = {"admin": "🛡", "publisher": "👤", "viewer": "👁"}
 
 
 def _users_view() -> tuple[str, InlineKeyboardMarkup | None]:
-    """The list and, for each publisher and viewer, a button to swap the role and one to drop it.
-    Admins are listed without buttons: they change only on disk."""
+    """The list and, for each publisher and viewer, a button to turn it off or on, one to swap the role and one to
+    drop it. Admins are listed without buttons: they change only on disk."""
     lines = [T("users.head")]
     rows = []
-    for uid, u in sorted(_users().items(), key=lambda kv: (ROLES.index(kv[1]["role"]), kv[1].get("name", ""))):
-        name = u.get("name") or str(uid)
-        lines.append(f"{ROLE_ICON[u['role']]} {name} — {u['role']} ({uid})")
+    for uid, u in sorted(_listed().items(), key=lambda kv: (ROLES.index(kv[1]["role"]), kv[1].get("name", ""))):
+        name, off = u.get("name") or str(uid), u.get("off")
+        lines.append(f"{'⏸' if off else ROLE_ICON[u['role']]} {name} — {u['role']}{T('users.is_off') if off else ''} ({uid})")
         if u["role"] != "admin":
             other = "viewer" if u["role"] == "publisher" else "publisher"
-            rows.append([InlineKeyboardButton(f"{ROLE_ICON[other]} {name} → {other}", callback_data=f"users:{other}:{uid}"),
-                         InlineKeyboardButton(f"❌ {name}", callback_data=f"users:rm:{uid}")])
+            rows.append([InlineKeyboardButton(f"{'▶️' if off else '⏸'} {name}", callback_data=f"users:{'on' if off else 'off'}:{uid}"),
+                         InlineKeyboardButton(f"{ROLE_ICON[other]} → {other}", callback_data=f"users:{other}:{uid}"),
+                         InlineKeyboardButton("❌", callback_data=f"users:rm:{uid}")])
     return "\n".join(lines), InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -986,27 +993,36 @@ async def on_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _on_users(update: Update) -> None:
-    """A tap on a /users button or on an access request: set the role or drop the user. Only an admin,
-    and never on an admin."""
+    """A tap on a /users button or on an access request: set the role, turn the user off or on, or drop it. A new role
+    leaves who is off off. Only an admin, and never on an admin."""
     q = update.callback_query
     if _role_of(update.effective_user.id) != "admin":
         await q.answer(T("admins_only"), show_alert=True)
         return
     source, action, uid = USERS_DATA.match(q.data).groups()
     uid = int(uid)
-    by, name = _username_of(update), _users().get(uid, {}).get("name")
-    if action != "rm" and not name:
+    by, old = _username_of(update), _listed().get(uid)
+    name = (old or {}).get("name")
+    if action in ROLES and not name:
         try:
             ch = await update.get_bot().get_chat(uid)
             name = ch.full_name or ch.username or str(uid)
         except Exception:
             name = str(uid)
-    role = _role_of(uid)
-    if role == "admin":
+    if old and old["role"] == "admin":
         await q.answer(T("users.admin_on_disk"), show_alert=True)
         return
-    _set(USERS_FILE, uid, None if action == "rm" else {"role": action, "name": name})
-    note = f"{ROLE_ICON[action]} {action}" if action != "rm" else T("no") if role == "none" else T("users.out")
+    if action in ROLES:
+        _set(USERS_FILE, uid, {**(old or {}), "role": action, "name": name})
+        note = f"{ROLE_ICON[action]} {action}{T('users.is_off') if old and old.get('off') else ''}"
+    elif action == "rm":
+        _set(USERS_FILE, uid, None)
+        note = T("users.out") if old else T("no")
+    elif old:  # off, on
+        _set(USERS_FILE, uid, {**{k: v for k, v in old.items() if k != "off"}, **({"off": True} if action == "off" else {})})
+        note = T(f"users.{action}")
+    else:  # dropped meanwhile
+        note = T("users.out")
     log("*", f"USERS {action} user_id={uid} by={by} from={source}")
     await q.answer(note)
     try:
